@@ -356,6 +356,19 @@ export class AppConfigService {
   /**
    * Admin override to disable lag guard temporarily
    */
+  get indexerLagWarnLedgers(): number {
+    return this.configService.get("INDEXER_LAG_WARN_LEDGERS", { infer: true });
+  }
+
+  get indexerLagCriticalLedgers(): number {
+    return this.configService.get("INDEXER_LAG_CRITICAL_LEDGERS", { infer: true });
+  }
+
+  /** How long lag must persist before the alert level changes. */
+  get indexerLagSustainedMs(): number {
+    return this.configService.get("INDEXER_LAG_SUSTAINED_MS", { infer: true });
+  }
+
   get indexerLagGuardOverride(): boolean {
     return this.configService.get("INDEXER_LAG_GUARD_OVERRIDE", { infer: true });
   }

@@ -495,6 +495,23 @@ export const envSchema = Joi.object({
     .default(false)
     .description("Admin override to disable lag guard temporarily (for emergencies)"),
 
+  // ── Indexer lag alerting (issue #743) ────────────────────────────────────
+  INDEXER_LAG_WARN_LEDGERS: Joi.number()
+    .integer()
+    .min(1)
+    .default(10)
+    .description("Lag in ledgers that raises a warning and marks data as stale"),
+  INDEXER_LAG_CRITICAL_LEDGERS: Joi.number()
+    .integer()
+    .min(1)
+    .default(20)
+    .description("Lag in ledgers that raises a critical alert"),
+  INDEXER_LAG_SUSTAINED_MS: Joi.number()
+    .integer()
+    .min(0)
+    .default(120000)
+    .description("How long a lag level must persist before the alert state changes (hysteresis)"),
+
   // ── Abuse Signal Configuration ──────────────────────────────────────────
   ABUSE_SIGNAL_RETENTION_DAYS: Joi.number()
     .integer()
@@ -662,6 +679,9 @@ export interface EnvConfig {
   INDEXER_LAG_THRESHOLD_LEDGERS: number;
   INDEXER_LAG_GUARD_ENABLED: boolean;
   INDEXER_LAG_GUARD_OVERRIDE: boolean;
+  INDEXER_LAG_WARN_LEDGERS: number;
+  INDEXER_LAG_CRITICAL_LEDGERS: number;
+  INDEXER_LAG_SUSTAINED_MS: number;
   ABUSE_SIGNAL_RETENTION_DAYS: number;
   ABUSE_SIGNAL_SCORE_THRESHOLD: number;
   ABUSE_SIGNAL_GEO_ENABLED: boolean;
