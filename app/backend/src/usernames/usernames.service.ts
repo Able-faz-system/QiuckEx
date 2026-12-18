@@ -247,7 +247,8 @@ export class UsernamesService {
     dto: ProfileSettingsDto,
   ): Promise<
     | { status: "updated"; profile: EditableProfileRecord }
-    | { status: "conflict" | "not_found" }
+    | { status: "conflict"; currentVersion: number }
+    | { status: "not_found" }
   > {
     const normalized = this.normalizeUsername(dto.username);
     const startedAt = Date.now();
@@ -284,39 +285,39 @@ export class UsernamesService {
 
     // Idempotency: identical payload at the same version is a no-op.
     if (
-      currentRecord.profile_version === dto.profileVersion &&
+      currentRecord.profile_version === dto.version &&
       this.isSameProfileSettings(currentRecord, nextSettings)
     ) {
       this.logProfileUpdate("noop", normalized, dto.publicKey, startedAt, {
-        version: dto.profileVersion,
+        version: dto.version,
       });
       return { status: "updated", profile: currentRecord };
     }
 
     // Optimistic concurrency: only apply when the stored version matches.
-    if (currentRecord.profile_version !== dto.profileVersion) {
+    if (currentRecord.profile_version !== dto.version) {
       this.logProfileUpdate("conflict", normalized, dto.publicKey, startedAt, {
-        expectedVersion: dto.profileVersion,
+        expectedVersion: dto.version,
         actualVersion: currentRecord.profile_version,
       });
-      return { status: "conflict" };
+      return { status: "conflict", currentVersion: currentRecord.profile_version };
     }
 
     const result = await this.supabase.updateProfileSettings(
       dto.publicKey,
       normalized,
-      dto.profileVersion,
+      dto.version,
       nextSettings,
     );
 
     if (result.status === "updated") {
       this.logProfileUpdate("updated", normalized, dto.publicKey, startedAt, {
-        version: dto.profileVersion,
-        nextVersion: dto.profileVersion + 1,
+        version: dto.version,
+        nextVersion: dto.version + 1,
       });
     } else {
       this.logProfileUpdate(result.status, normalized, dto.publicKey, startedAt, {
-        expectedVersion: dto.profileVersion,
+        expectedVersion: dto.version,
       });
     }
 

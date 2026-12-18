@@ -214,7 +214,11 @@ export class SupabaseService {
     username: string,
     expectedVersion: number,
     profile: Omit<EditableProfileRecord, "username" | "public_key" | "profile_version">,
-  ): Promise<{ status: "updated"; profile: EditableProfileRecord } | { status: "conflict" | "not_found" }> {
+  ): Promise<
+    | { status: "updated"; profile: EditableProfileRecord }
+    | { status: "conflict"; currentVersion: number }
+    | { status: "not_found" }
+  > {
     const { data, error } = await this.client
       .from("usernames")
       .update({ ...profile, profile_version: expectedVersion + 1 })
@@ -229,14 +233,18 @@ export class SupabaseService {
       return { status: "updated", profile: data as EditableProfileRecord };
     }
 
+    // The conditional update matched no row. Re-read the authoritative version
+    // so the client can reconcile; a missing row means the caller does not own it.
     const { data: current, error: lookupError } = await this.client
       .from("usernames")
-      .select("username")
+      .select("username, profile_version")
       .eq("username", username)
       .eq("public_key", publicKey)
       .maybeSingle();
     if (lookupError) this.handleError(lookupError);
-    return current ? { status: "conflict" } : { status: "not_found" };
+    return current
+      ? { status: "conflict", currentVersion: (current as { profile_version: number }).profile_version }
+      : { status: "not_found" };
   }
 
   async getUsername(username: string): Promise<SearchProfileResult | null> {
