@@ -224,6 +224,14 @@ export class AppConfigService {
   }
 
   /**
+   * Delay before an announced key rotation can be activated. The outgoing key
+   * may cancel during this window. Undefined falls back to the service default.
+   */
+  get keyRotationActivationDelayMs(): number | undefined {
+    return this.configService.get("KEY_ROTATION_ACTIVATION_DELAY_MS", { infer: true });
+  }
+
+  /**
    * Maximum number of items to cache for transactions
    */
   get cacheMaxItems(): number {
