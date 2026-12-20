@@ -3,6 +3,7 @@ import { resolvePublicKey } from "@/lib/publicKey";
 import { createQuickexClient } from "@quickex/api-client";
 import type { components } from "@quickex/api-client/schemas";
 import type { NotificationCategory, StoredNotification } from "@/lib/notifications";
+import { logWarning } from "@/lib/logger";
 
 type InAppNotificationDto = components["schemas"]["InAppNotification"];
 
@@ -94,7 +95,7 @@ export async function fetchNotifications(
       degraded: false,
     };
   } catch (error) {
-    console.warn(
+    logWarning(
       "Notification center: backend unavailable, showing degraded state:",
       error,
     );
