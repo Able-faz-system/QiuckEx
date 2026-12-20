@@ -51,6 +51,13 @@ async function getCachedRegistry(): Promise<ContractRegistryCache | null> {
   }
 }
 
+
+function contractAddress(entry: ContractRegistryEntry): string {
+  const address = entry.id ?? entry.contractId;
+  if (!address) throw new Error('Registry entry has no contract address');
+  return address;
+}
+
 export const ContractRegistryService = {
   async sync(backendUrl: string): Promise<ContractRegistrySyncResult> {
     const cachedEnvelope = await getCachedRegistry();
@@ -108,6 +115,7 @@ export const ContractRegistryService = {
     for (const c of contracts) {
       registry[c.contractId] = {
         id: c.address,
+        contractId: c.address,
         wasmHash: '',
         version: c.version ? parseInt(c.version, 10) || 1 : 1,
         schemaVersion: c.version ?? '1.0.0',
@@ -130,13 +138,13 @@ export const ContractRegistryService = {
 
   async getContract(name: string): Promise<string> {
     if (memoryRegistry && memoryRegistry[name]) {
-      return memoryRegistry[name].id;
+      return contractAddress(memoryRegistry[name]);
     }
     const cached = await AsyncStorage.getItem(CACHE_KEY);
     if (!cached) throw new Error('Registry missing');
     const registry = JSON.parse(cached).data as ContractRegistry;
     if (!registry[name]) throw new Error(`Contract ${name} missing from registry`);
-    return registry[name].id;
+    return contractAddress(registry[name]);
   },
 
   async getContractEntry(name: string): Promise<ContractRegistryEntry | null> {

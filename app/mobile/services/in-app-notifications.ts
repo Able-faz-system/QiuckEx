@@ -1,5 +1,5 @@
 import { createQuickexClient } from "@quickex/api-client";
-import type { paths } from "@quickex/api-client/schemas";
+import type { components, paths } from "@quickex/api-client/schemas";
 import { API_URL } from "../src/config/build";
 
 /**
@@ -10,13 +10,7 @@ const API_BASE_URL = API_URL;
 
 type InAppListResponse =
   paths["/notifications/in-app"]["get"]["responses"]["200"]["content"]["application/json"];
-type InAppNotificationFromApi = paths["/notifications/in-app"]["get"]["responses"]["200"]["content"]["application/json"] extends (infer T)[]
-  ? T
-  : paths["/notifications/in-app"]["get"]["responses"]["200"]["content"]["application/json"] extends { data?: (infer T)[] | null }
-    ? T
-    : never;
-
-export type InAppNotificationDto = InAppNotificationFromApi;
+export type InAppNotificationDto = components["schemas"]["InAppNotification"];
 
 export interface FetchInAppOptions {
   page?: number;
@@ -82,7 +76,7 @@ export async function markAllInAppNotificationsRead(publicKey: string): Promise<
 }
 
 export function countUnreadInAppNotifications(
-  notifications: Array<{ read: boolean }>,
+  notifications: { read: boolean }[],
 ): number {
   return notifications.filter((notification) => !notification.read).length;
 }

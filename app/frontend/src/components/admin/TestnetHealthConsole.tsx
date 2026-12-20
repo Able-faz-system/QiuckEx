@@ -615,6 +615,11 @@ export function TestnetHealthConsole() {
               <Metric label="Environment" value={report.environment} />
               <Metric label="Network" value={report.network} />
               <Metric label="Registry" value={`v${report.sections.registry.version}`} />
+              <Metric
+                label="API registry"
+                value={`v${registryMeta?.version ?? "?"}`}
+                hint={registryMeta?.authoritative ? "Authoritative" : "Unverified"}
+              />
               <Metric label="Report ID" value={report.reportId.slice(0, 8)} />
             </div>
             {environmentRows.length === 0 ? (

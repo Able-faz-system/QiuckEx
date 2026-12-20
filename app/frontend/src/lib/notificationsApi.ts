@@ -1,16 +1,10 @@
 import { getQuickexApiBase } from "@/lib/api";
 import { resolvePublicKey } from "@/lib/publicKey";
 import { createQuickexClient } from "@quickex/api-client";
-import type { paths } from "@quickex/api-client/schemas";
+import type { components } from "@quickex/api-client/schemas";
 import type { NotificationCategory, StoredNotification } from "@/lib/notifications";
 
-type InAppNotificationDto = NonNullable<
-  paths["/notifications/in-app"]["get"]["responses"]["200"]["content"]["application/json"] extends (infer T)[]
-    ? T
-    : paths["/notifications/in-app"]["get"]["responses"]["200"]["content"]["application/json"] extends { data?: (infer T)[] | null }
-      ? T
-      : never
->;
+type InAppNotificationDto = components["schemas"]["InAppNotification"];
 
 export interface FetchNotificationsResult {
   notifications: StoredNotification[];

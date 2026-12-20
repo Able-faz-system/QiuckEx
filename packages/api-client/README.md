@@ -1,7 +1,7 @@
 # @quickex/api-client
 
 A generated, **typed** client for the QuickEx backend, produced from the
-OpenAPI spec at `app/backend/docs/openapi.yaml`.
+OpenAPI spec at `docs/openapi.json`.
 
 Keeping the client generated (instead of hand-writing request/response types)
 means client types can no longer silently diverge from the backend routes and

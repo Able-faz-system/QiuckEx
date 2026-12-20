@@ -26,7 +26,7 @@ function mapReceiptToTransactionItem(receipt: NormalizedReceipt): TransactionIte
     timestamp: receipt.createdAt,
     txHash: receipt.txHash,
     pagingToken: receipt.receiptId,
-    source: receipt.sender.address,
+    source: receipt.sender.address ?? '',
     destination: receipt.receiver?.address || '',
     status: receipt.status === 'success' ? 'Success' : receipt.status === 'pending' ? 'Pending' : 'Success',
   };
