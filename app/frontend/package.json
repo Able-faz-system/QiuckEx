@@ -9,6 +9,7 @@
     "lint": "eslint",
     "test": "vitest run",
     "test:watch": "vitest",
+    "test:journeys": "playwright test --config playwright.journeys.config.ts",
     "check:i18n": "node scripts/check-i18n-parity.mjs"
   },
   "dependencies": {
