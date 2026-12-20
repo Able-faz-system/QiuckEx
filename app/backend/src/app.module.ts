@@ -32,6 +32,7 @@ import { BulkOperationsModule } from "./bulk-operations/bulk-operations.module";
 import { CorrelationIdMiddleware } from "./common/middleware/correlation-id.middleware";
 import { OrganizationContextMiddleware } from "./common/middleware/organization-context.middleware";
 import { ShadowTrafficMiddleware } from "./environment-parity/shadow-traffic.middleware";
+import { JsonPayloadGuardMiddleware } from "./common/middleware/json-payload-guard.middleware";
 import { NotificationsModule } from "./notifications/notifications.module";
 import { IngestionModule } from "./ingestion/ingestion.module";
 import { ApiKeysModule } from "./api-keys/api-keys.module";
@@ -177,6 +178,11 @@ configure(consumer: MiddlewareConsumer) {
   // guard, interceptor, and filter can attach it to logs and error responses.
   consumer
     .apply(CorrelationIdMiddleware)
+    .forRoutes("*");
+
+  // Reject over-deep or prototype-polluting JSON bodies before any controller.
+  consumer
+    .apply(JsonPayloadGuardMiddleware)
     .forRoutes("*");
 
   consumer
