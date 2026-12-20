@@ -39,7 +39,10 @@ function redactString(value: string): string {
 
 export function redactPII(value: unknown): unknown {
   if (typeof value === "string") {
-    return redactString(value);
+    return value
+      .replace(CARD_RE, "[REDACTED_CARD]")
+      .replace(EMAIL_RE, "[REDACTED_EMAIL]")
+      .replace(PHONE_RE, "[REDACTED_PHONE]");
   }
 
   if (Array.isArray(value)) {

@@ -1,13 +1,12 @@
 import { Module } from "@nestjs/common";
-import { HorizonService } from "../transactions/horizon.service";
+import { TransactionsModule } from "../transactions/transactions.module";
 import { PaymentsController } from "./payments.controller";
-import { ApiKeysModule } from "../api-keys/api-keys.module";
-import { ApiKeyGuard } from "../auth/guards/api-key.guard";
+import { PaymentsService } from "./payments.service";
 
 @Module({
-  imports: [ApiKeysModule],
+  imports: [TransactionsModule],
   controllers: [PaymentsController],
-  providers: [HorizonService, ApiKeyGuard],
-  exports: [],
+  providers: [PaymentsService],
+  exports: [PaymentsService],
 })
 export class PaymentsModule {}
