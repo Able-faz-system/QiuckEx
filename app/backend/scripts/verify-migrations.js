@@ -113,29 +113,43 @@ function lintMigrationSql(sql, filename, options = {}) {
     });
   }
 
-  // Rule: ADD COLUMN ... NOT NULL without DEFAULT.
-  const addColumnNotNullRe = /\bALTER\s+TABLE\b[\s\S]*?\bADD\s+COLUMN\b[\s\S]*?\bNOT\s+NULL\b/i;
-  const addColumnDefaultRe = /\bDEFAULT\b/i;
-  // Also catch single-line forms.
+  // Rule: ADD COLUMN ... NOT NULL without DEFAULT / with volatile DEFAULT.
+  const volatileDefaultRe = /\bDEFAULT\s+(?:now\(\)|clock_timestamp\(\)|statement_timestamp\(\)|transaction_timestamp\(\)|timeofday\(\)|random\(\)|gen_random_uuid\(\)|uuid_generate_v4\(\)|nextval\s*\()/i;
   for (let i = 0; i < strippedLines.length; i++) {
     const line = strippedLines[i];
     if (!/\bADD\s+COLUMN\b/i.test(line)) continue;
     if (!/\bNOT\s+NULL\b/i.test(line)) continue;
-    if (addColumnDefaultRe.test(line)) continue;
+    const hasDefault = /\bDEFAULT\b/i.test(line);
     const reason = findOverrideReason(lines, i);
     if (reason) continue;
     if (baselined) continue;
-    issues.push({
-      rule: 'add-column-not-null-no-default',
-      severity: 'error',
-      line: i + 1,
-      message:
-        `ADD COLUMN ... NOT NULL without DEFAULT can lock/rewrite and fails on populated tables. ` +
-        `Add the column nullable (or with a non-volatile DEFAULT), backfill, then add a NOT VALID check/constraint in separate steps. ` +
-        `If intentionally safe, add \`-- lock-safety-override: <reason>\`.`,
-      filename,
-      snippet: (lines[i] || '').trim(),
-    });
+    if (!hasDefault) {
+      issues.push({
+        rule: 'add-column-not-null-no-default',
+        severity: 'error',
+        line: i + 1,
+        message:
+          `ADD COLUMN ... NOT NULL without DEFAULT can lock/rewrite and fails on populated tables. ` +
+          `Add the column nullable (or with a non-volatile DEFAULT), backfill, then add a NOT VALID check/constraint in separate steps. ` +
+          `If intentionally safe, add \`-- lock-safety-override: <reason>\`.`,
+        filename,
+        snippet: (lines[i] || '').trim(),
+      });
+      continue;
+    }
+    if (volatileDefaultRe.test(line)) {
+      issues.push({
+        rule: 'add-column-volatile-default',
+        severity: 'error',
+        line: i + 1,
+        message:
+          `ADD COLUMN ... NOT NULL with a volatile DEFAULT may rewrite the table under an ACCESS EXCLUSIVE lock (Postgres <11 always rewrites; volatile defaults can still force rewrites). ` +
+          `Use a nullable column or a non-volatile constant DEFAULT, then backfill in batches. ` +
+          `If intentionally safe, add \`-- lock-safety-override: <reason>\`.`,
+        filename,
+        snippet: (lines[i] || '').trim(),
+      });
+    }
   }
 
   // Rule: ALTER COLUMN TYPE (table rewrite / lock hazard).
