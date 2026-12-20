@@ -1,3 +1,4 @@
+import { ETag } from "../common/interceptors/etag.interceptor";
 import {
   Body,
   Controller,
@@ -58,6 +59,7 @@ export class StellarController {
 
   @Get("verified-assets")
   @RateLimitTier("public-read")
+  @ETag()
   @ApiOperation({
     summary: "List verified assets for payment links and path swaps",
     description:
