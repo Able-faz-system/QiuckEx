@@ -1,32 +1,20 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import { createQuickexClient } from '@quickex/api-client';
+import type { paths } from '@quickex/api-client/schemas';
 import type { ContractEntry } from '../types/runtime-config';
 
 const CACHE_KEY = '@contract_registry';
 export const REGISTRY_CACHE_TTL_MS = 1000 * 60 * 60 * 24; // 24 hours
 
-export interface ContractRegistryEntry {
-  id: string;
-  wasmHash: string;
-  version: number;
-  schemaVersion: string;
-  schemaCompatibility: { min: string; max: string };
-  networkPassphrase: string;
-  deploymentId?: string;
-  initParams?: Record<string, unknown>;
-  updatedAt: string;
-  metadata?: Record<string, unknown>;
-}
+type RegistryResponse =
+  paths['/contracts/registry']['get']['responses']['200']['content']['application/json'];
+
+export type ContractRegistryEntry = NonNullable<
+  RegistryResponse['data'][string]
+>;
 
 export interface ContractRegistry {
   [key: string]: ContractRegistryEntry;
-}
-
-interface ContractRegistryEnvelope {
-  network: string;
-  authoritative: boolean;
-  version: number;
-  etag: string;
-  data: ContractRegistry;
 }
 
 export interface ContractRegistrySyncResult {
@@ -44,12 +32,12 @@ interface ContractRegistryCache {
 
 let memoryRegistry: ContractRegistry | null = null;
 
-function isContractRegistryEnvelope(value: unknown): value is ContractRegistryEnvelope {
+function isContractRegistry(data: unknown): data is RegistryResponse {
   return (
-    typeof value === 'object' &&
-    value !== null &&
-    typeof (value as ContractRegistryEnvelope).data === 'object' &&
-    (value as ContractRegistryEnvelope).data !== null
+    typeof data === 'object' &&
+    data !== null &&
+    typeof (data as RegistryResponse).data === 'object' &&
+    (data as RegistryResponse).data !== null
   );
 }
 
@@ -65,16 +53,13 @@ async function getCachedRegistry(): Promise<ContractRegistryCache | null> {
 
 export const ContractRegistryService = {
   async sync(backendUrl: string): Promise<ContractRegistrySyncResult> {
-    // Retrieve the cached envelope so its ETag can drive a conditional request.
     const cachedEnvelope = await getCachedRegistry();
-
-    const headers: Record<string, string> = {};
-    if (cachedEnvelope?.etag) {
-      headers['If-None-Match'] = cachedEnvelope.etag;
-    }
+    const client = createQuickexClient({ baseUrl: backendUrl });
 
     try {
-      const response = await fetch(`${backendUrl}/contracts/registry`, { headers });
+      const { data, error, response } = await client.GET('/contracts/registry', {
+        params: { header: cachedEnvelope?.etag ? { 'If-None-Match': cachedEnvelope.etag } : undefined },
+      });
 
       // 304 Not Modified — the cached registry is still authoritative.
       if (response.status === 304 && cachedEnvelope) {
@@ -90,34 +75,19 @@ export const ContractRegistryService = {
       if (response.status === 404) {
         throw new Error('Contract registry route not found on backend');
       }
-      if (!response.ok) {
+      if (error || !isContractRegistry(data)) {
         throw new Error(`Failed to fetch registry (status ${response.status})`);
       }
 
-      const body: unknown = await response.json();
-      if (!isContractRegistryEnvelope(body)) {
-        throw new Error('Contract registry response payload is malformed');
-      }
-
-      const data = body.data;
-      const etag = response.headers?.get?.('ETag') || body.etag;
+      const registry = data.data as ContractRegistry;
+      const etag = response.headers?.get?.('ETag') || data.etag;
       const timestamp = Date.now();
-      memoryRegistry = data;
-      await AsyncStorage.setItem(CACHE_KEY, JSON.stringify({
-        timestamp,
-        data,
-        etag
-      }));
-      return {
-        registry: data,
-        fetchedAt: timestamp,
-        isStale: false,
-        source: 'network',
-      };
+      memoryRegistry = registry;
+      await AsyncStorage.setItem(CACHE_KEY, JSON.stringify({ timestamp, data: registry, etag }));
+      return { registry, fetchedAt: timestamp, isStale: false, source: 'network' };
     } catch (error) {
       if (cachedEnvelope) {
         memoryRegistry = cachedEnvelope.data;
-        // Serve stale cache if offline or backend returned bad data
         return {
           registry: cachedEnvelope.data,
           fetchedAt: cachedEnvelope.timestamp,
@@ -145,7 +115,7 @@ export const ContractRegistryService = {
         networkPassphrase: networkPassphrase ?? '',
         updatedAt: c.deployedAt ?? new Date().toISOString(),
         metadata: { address: c.address, version: c.version },
-      };
+      } as ContractRegistryEntry;
     }
     memoryRegistry = registry;
     await AsyncStorage.setItem(
@@ -164,7 +134,7 @@ export const ContractRegistryService = {
     }
     const cached = await AsyncStorage.getItem(CACHE_KEY);
     if (!cached) throw new Error('Registry missing');
-    const registry = JSON.parse(cached).data;
+    const registry = JSON.parse(cached).data as ContractRegistry;
     if (!registry[name]) throw new Error(`Contract ${name} missing from registry`);
     return registry[name].id;
   },
@@ -176,7 +146,7 @@ export const ContractRegistryService = {
     const cached = await AsyncStorage.getItem(CACHE_KEY);
     if (!cached) return null;
     try {
-      const registry = JSON.parse(cached).data;
+      const registry = JSON.parse(cached).data as ContractRegistry;
       return registry[name] ?? null;
     } catch {
       return null;
@@ -190,7 +160,7 @@ export const ContractRegistryService = {
     const cached = await AsyncStorage.getItem(CACHE_KEY);
     if (!cached) return {};
     try {
-      const registry = JSON.parse(cached).data;
+      const registry = JSON.parse(cached).data as ContractRegistry;
       return registry ?? {};
     } catch {
       return {};
@@ -201,4 +171,3 @@ export const ContractRegistryService = {
     memoryRegistry = null;
   },
 };
-

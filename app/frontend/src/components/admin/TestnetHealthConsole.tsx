@@ -17,6 +17,7 @@ import {
 } from "lucide-react";
 
 import { getQuickexApiBase } from "@/lib/api";
+import { fetchContractRegistry } from "@/lib/contractsApi";
 
 type Severity = "critical" | "warning" | "info";
 type Category = "smoke" | "registry" | "lag" | "environment";
@@ -218,6 +219,7 @@ export function TestnetHealthConsole() {
   const [error, setError] = useState<string | null>(null);
   const [severity, setSeverity] = useState<Severity | "all">("all");
   const [category, setCategory] = useState<Category | "all">("all");
+  const [registryMeta, setRegistryMeta] = useState<{ version?: number; authoritative?: boolean } | null>(null);
 
   const loadReport = useCallback(async () => {
     if (inFlight.current) return;
@@ -248,6 +250,10 @@ export function TestnetHealthConsole() {
       }
 
       setReport(payload);
+
+      // Typed shared-client fetch (OpenAPI-generated) for registry drift visibility.
+      const reg = await fetchContractRegistry({ baseUrl: apiBase });
+      if (reg.data) setRegistryMeta({ version: reg.data.version, authoritative: reg.data.authoritative });
       setError(null);
     } catch (loadError) {
       setError(

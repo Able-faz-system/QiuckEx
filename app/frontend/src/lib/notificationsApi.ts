@@ -1,23 +1,16 @@
 import { getQuickexApiBase } from "@/lib/api";
 import { resolvePublicKey } from "@/lib/publicKey";
+import { createQuickexClient } from "@quickex/api-client";
+import type { paths } from "@quickex/api-client/schemas";
 import type { NotificationCategory, StoredNotification } from "@/lib/notifications";
 
-/**
- * Backend in-app notification shape returned by `GET /notifications/in-app`.
- * Mirrors `InAppNotification` in the backend notifications module and the
- * mobile `InAppNotificationDto`.
- */
-export interface InAppNotificationDto {
-  id: string;
-  publicKey: string;
-  eventType: string;
-  eventId: string;
-  title: string;
-  body: string;
-  read: boolean;
-  metadata?: Record<string, unknown> | null;
-  createdAt: string;
-}
+type InAppNotificationDto = NonNullable<
+  paths["/notifications/in-app"]["get"]["responses"]["200"]["content"]["application/json"] extends (infer T)[]
+    ? T
+    : paths["/notifications/in-app"]["get"]["responses"]["200"]["content"]["application/json"] extends { data?: (infer T)[] | null }
+      ? T
+      : never
+>;
 
 export interface FetchNotificationsResult {
   notifications: StoredNotification[];
@@ -39,11 +32,6 @@ const CATEGORY_BY_EVENT_PREFIX: Array<{
   },
 ];
 
-/**
- * Maps a backend `eventType` onto the frontend notification categories used by
- * the category filter UI. Unknown event types fall back to "system" so that
- * server-generated notifications always render.
- */
 export function categoryForEventType(eventType: string): NotificationCategory {
   const normalized = eventType.toLowerCase();
   const match = CATEGORY_BY_EVENT_PREFIX.find((entry) => entry.match(normalized));
@@ -58,19 +46,15 @@ function readMetadataString(
   return typeof value === "string" && value.length > 0 ? value : undefined;
 }
 
-/**
- * Converts a backend in-app notification into the `StoredNotification` shape
- * consumed by the notification center UI.
- */
 export function mapInAppNotification(
   notification: InAppNotificationDto,
 ): StoredNotification {
   const href =
-    readMetadataString(notification.metadata, "href") ??
-    readMetadataString(notification.metadata, "url") ??
+    readMetadataString(notification.metadata as Record<string, unknown> | null | undefined, "href") ??
+    readMetadataString(notification.metadata as Record<string, unknown> | null | undefined, "url") ??
     "/notifications";
   const actionLabel =
-    readMetadataString(notification.metadata, "actionLabel") ??
+    readMetadataString(notification.metadata as Record<string, unknown> | null | undefined, "actionLabel") ??
     "Open notification";
 
   return {
@@ -85,41 +69,11 @@ export function mapInAppNotification(
   };
 }
 
-async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
-  const response = await fetch(`${getQuickexApiBase()}${path}`, {
-    ...init,
-    headers: {
-      Accept: "application/json",
-      "Content-Type": "application/json",
-      ...(init?.headers ?? {}),
-    },
-  });
-
-  if (!response.ok) {
-    let message = `Server error (${response.status})`;
-    try {
-      const body = (await response.json()) as { message?: string };
-      if (body.message) message = body.message;
-    } catch {
-      // keep the status-code message
-    }
-    throw new Error(message);
-  }
-
-  if (response.status === 204) {
-    return undefined as T;
-  }
-
-  const text = await response.text();
-  if (!text) {
-    return undefined as T;
-  }
-
-  return JSON.parse(text) as T;
-}
-
 function unwrapList(
-  payload: InAppNotificationDto[] | { data?: InAppNotificationDto[] | null } | null | undefined,
+  payload:
+    | InAppNotificationDto[]
+    | { data?: InAppNotificationDto[] | null }
+    | undefined,
 ): InAppNotificationDto[] {
   if (!payload) return [];
   if (Array.isArray(payload)) return payload;
@@ -127,30 +81,22 @@ function unwrapList(
   return [];
 }
 
-/**
- * Fetches the current user's in-app notifications from the backend.
- *
- * On failure the caller receives an empty list with `degraded: true` so the UI
- * can render a visible degraded-state indicator instead of a hardcoded seed.
- */
 export async function fetchNotifications(
   options: { page?: number; limit?: number } = {},
 ): Promise<FetchNotificationsResult> {
   const { page = 1, limit = 50 } = options;
   const publicKey = resolvePublicKey();
-  const params = new URLSearchParams({
-    publicKey,
-    page: String(page),
-    limit: String(limit),
-  });
+  const client = createQuickexClient({ baseUrl: getQuickexApiBase() });
 
   try {
-    const payload = await requestJson<
-      InAppNotificationDto[] | { data?: InAppNotificationDto[] | null }
-    >(`/notifications/in-app?${params.toString()}`);
-
+    const { data, error, response } = await client.GET("/notifications/in-app", {
+      params: { query: { publicKey, page, limit } },
+    });
+    if (error || !response.ok) {
+      throw new Error((error as { message?: string } | undefined)?.message || `Server error (${response.status})`);
+    }
     return {
-      notifications: unwrapList(payload).map(mapInAppNotification),
+      notifications: unwrapList(data as InAppNotificationDto[] | { data?: InAppNotificationDto[] | null }).map(mapInAppNotification),
       degraded: false,
     };
   } catch (error) {
@@ -162,23 +108,23 @@ export async function fetchNotifications(
   }
 }
 
-/**
- * Marks a single notification as read on the backend.
- * Throws when the backend call fails so callers can surface the error.
- */
 export async function markNotificationRead(id: string): Promise<void> {
-  await requestJson(`/notifications/in-app/${encodeURIComponent(id)}/read`, {
-    method: "POST",
+  const client = createQuickexClient({ baseUrl: getQuickexApiBase() });
+  const { error, response } = await client.POST("/notifications/in-app/{id}/read", {
+    params: { path: { id } },
   });
+  if (error || !response.ok) {
+    throw new Error((error as { message?: string } | undefined)?.message || `Server error (${response.status})`);
+  }
 }
 
-/**
- * Marks every notification as read on the backend.
- * Throws when the backend call fails so callers can surface the error.
- */
 export async function markAllNotificationsRead(): Promise<void> {
-  const params = new URLSearchParams({ publicKey: resolvePublicKey() });
-  await requestJson(`/notifications/in-app/read-all?${params.toString()}`, {
-    method: "POST",
+  const client = createQuickexClient({ baseUrl: getQuickexApiBase() });
+  const params = { publicKey: resolvePublicKey() };
+  const { error, response } = await client.POST("/notifications/in-app/read-all", {
+    params: { query: params },
   });
+  if (error || !response.ok) {
+    throw new Error((error as { message?: string } | undefined)?.message || `Server error (${response.status})`);
+  }
 }

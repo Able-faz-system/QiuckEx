@@ -1277,10 +1277,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /**
-         * Get a normalized receipt for a transaction
-         * @description Joins live Horizon/RPC data against the indexed receipts table, so it fails closed while the indexer is behind rather than returning a receipt with silently missing indexed metadata.
-         */
+        /** Get a normalized receipt by transaction hash */
         get: operations["getReceiptByTxHash"];
         put?: never;
         post?: never;
@@ -1297,10 +1294,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /**
-         * List normalized receipts for an address
-         * @description A browse surface ordered newest-first, so it is served while lagging and annotated with the staleness headers.
-         */
+        /** List normalized receipts for an address */
         get: operations["getReceiptsByAddress"];
         put?: never;
         post?: never;
@@ -1671,6 +1665,77 @@ export interface paths {
         get: operations["evaluateFeatureFlag"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/contracts/registry": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Fetch the authoritative contract registry for the active network
+         * @description Returns the contract registry with an ETag header for change detection. Send If-None-Match with a prior ETag to get a 304 Not Modified response.
+         */
+        get: operations["getContractRegistry"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/notifications/in-app": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get in-app notifications for the authenticated user */
+        get: operations["getInAppNotifications"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/notifications/in-app/{id}/read": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Mark a notification as read */
+        post: operations["markInAppNotificationRead"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/notifications/in-app/read-all": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Mark all notifications as read */
+        post: operations["markAllInAppNotificationsRead"];
         delete?: never;
         options?: never;
         head?: never;
@@ -2395,6 +2460,129 @@ export interface components {
             icon?: string;
             /** Format: uri */
             tomlUrl?: string;
+        };
+        ContractSchemaCompatibility: {
+            min: string;
+            max: string;
+        };
+        ContractRegistryEntry: {
+            id?: string;
+            wasmHash?: string;
+            version?: number;
+            contractVersion?: number;
+            schemaVersion?: string;
+            schemaCompatibility?: components["schemas"]["ContractSchemaCompatibility"];
+            networkPassphrase?: string;
+            deploymentId?: string;
+            initParams?: {
+                [key: string]: unknown;
+            };
+            updatedAt?: string;
+            metadata?: {
+                [key: string]: unknown;
+            };
+            contractId?: string;
+            previousContractId?: string;
+            effectiveLedger?: number | null;
+            effectiveTime?: string | null;
+        } & {
+            [key: string]: unknown;
+        };
+        ContractRegistryResponse: {
+            network: string;
+            etag: string;
+            version: number;
+            authoritative: boolean;
+            data: {
+                [key: string]: components["schemas"]["ContractRegistryEntry"];
+            };
+        };
+        InAppNotification: {
+            id: string;
+            publicKey: string;
+            eventType: string;
+            eventId: string;
+            title: string;
+            body: string;
+            read: boolean;
+            metadata?: {
+                [key: string]: unknown;
+            } | null;
+            createdAt: string;
+        };
+        InAppReadResponse: {
+            success?: boolean;
+            unreadCount?: number;
+            syncedAt?: string;
+        };
+        ReceiptParty: {
+            address?: string | null;
+            username?: string | null;
+        };
+        ReceiptAsset: {
+            /** @enum {string} */
+            type?: "native" | "credit_alphanum4" | "credit_alphanum12";
+            code?: string;
+            issuer?: string | null;
+        };
+        ReceiptFee: {
+            baseFeeSatoshis?: string;
+            totalFeeSatoshis?: string;
+            feeXlm?: string;
+        };
+        ReceiptContract: {
+            contractId?: string;
+            functionName?: string;
+            args?: {
+                [key: string]: unknown;
+            };
+            returnValue?: string | null;
+            resources?: {
+                [key: string]: unknown;
+            } | null;
+            receiptReference?: string;
+        } | null;
+        ReceiptDiagnostic: {
+            errorCode?: string | null;
+            errorMessage?: string | null;
+            resultXdr?: string | null;
+            envelopeXdr?: string | null;
+        };
+        NormalizedReceipt: {
+            receiptId: string;
+            receiptHash: string;
+            txHash: string;
+            operationIndex: number;
+            /** @enum {string} */
+            type: "payment" | "refund" | "contract_action";
+            /** @enum {string} */
+            status: "success" | "pending" | "failed";
+            receiptReference?: string | null;
+            createdAt: string;
+            updatedAt: string;
+            ledger?: number | null;
+            sender: components["schemas"]["ReceiptParty"];
+            receiver?: components["schemas"]["ReceiptParty"] | null;
+            asset: components["schemas"]["ReceiptAsset"];
+            amount: string;
+            displayAmount: string;
+            memo?: string | null;
+            /** @enum {string} */
+            memoType: "text" | "id" | "hash" | "return" | "none";
+            fee: components["schemas"]["ReceiptFee"];
+            contract?: components["schemas"]["ReceiptContract"];
+            diagnostic: components["schemas"]["ReceiptDiagnostic"];
+            /** @enum {string} */
+            network: "testnet" | "mainnet";
+            explorerUrl: string;
+        };
+        ReceiptResponse: {
+            receipt: components["schemas"]["NormalizedReceipt"];
+        };
+        ReceiptListResponse: {
+            receipts: components["schemas"]["NormalizedReceipt"][];
+            nextCursor: string | null;
+            total: number;
         };
     };
     responses: {
@@ -4580,19 +4768,29 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Normalized receipt */
+            /** @description Receipt */
             200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ReceiptResponse"];
+                };
+            };
+            /** @description Not found */
+            404: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content?: never;
             };
-            503: components["responses"]["IndexerLagging"];
         };
     };
     getReceiptsByAddress: {
         parameters: {
             query?: {
+                type?: "payment" | "refund" | "contract_action";
+                status?: "success" | "pending" | "failed";
                 limit?: number;
                 cursor?: string;
             };
@@ -4604,14 +4802,14 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Paginated receipt list */
+            /** @description Receipt list */
             200: {
                 headers: {
-                    "X-QuickEx-Indexer-Lag-Ledgers": components["headers"]["IndexerLagLedgers"];
-                    "X-QuickEx-Indexer-Last-Ledger": components["headers"]["IndexerLastLedger"];
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ReceiptListResponse"];
+                };
             };
         };
     };
@@ -5075,6 +5273,107 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+        };
+    };
+    getContractRegistry: {
+        parameters: {
+            query?: never;
+            header?: {
+                "If-None-Match"?: string;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Registry */
+            200: {
+                headers: {
+                    ETag?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ContractRegistryResponse"];
+                };
+            };
+            /** @description Registry unchanged since last poll */
+            304: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getInAppNotifications: {
+        parameters: {
+            query?: {
+                page?: number;
+                limit?: number;
+                /** @description Wallet public key (used by clients that resolve identity client-side). */
+                publicKey?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Array of in-app notifications */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InAppNotification"][] | {
+                        data?: components["schemas"]["InAppNotification"][];
+                    };
+                };
+            };
+        };
+    };
+    markInAppNotificationRead: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Read result */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InAppReadResponse"];
+                };
+            };
+        };
+    };
+    markAllInAppNotificationsRead: {
+        parameters: {
+            query?: {
+                publicKey?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Read result */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InAppReadResponse"];
+                };
             };
         };
     };

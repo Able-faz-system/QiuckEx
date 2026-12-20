@@ -3955,14 +3955,12 @@ components:
           items:
             type: string
             enum:
-              [
-                links:read,
-                links:write,
-                transactions:read,
-                usernames:read,
-                refunds:write,
-                admin,
-              ]
+              - links:read
+              - links:write
+              - transactions:read
+              - usernames:read
+              - refunds:write
+              - admin
           minItems: 1
         owner_id:
           type: string
