@@ -69,6 +69,17 @@ ALTER TABLE users ADD COLUMN status TEXT NOT NULL DEFAULT 'active';
   assert.deepEqual(issues, []);
 });
 
+test('unsafe: ADD COLUMN NOT NULL with volatile DEFAULT fails', () => {
+  const sql = `
+SET lock_timeout = '5s';
+ALTER TABLE users ADD COLUMN created_at TIMESTAMPTZ NOT NULL DEFAULT now();
+`;
+  const issues = lint(sql);
+  assert.equal(issues.length, 1);
+  assert.equal(issues[0].rule, 'add-column-volatile-default');
+  assert.match(issues[0].message, /volatile DEFAULT/i);
+});
+
 test('safe: nullable ADD COLUMN passes', () => {
   const sql = `
 SET lock_timeout = '5s';
