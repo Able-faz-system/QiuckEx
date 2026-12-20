@@ -2,6 +2,7 @@ import { Module, forwardRef } from "@nestjs/common";
 import { IdempotencyModule } from "../common/idempotency/idempotency.module";
 import { LinksController } from "./links.controller";
 import { LinksService } from "./links.service";
+import { LinkMetadataIdempotencyService } from "./link-metadata-idempotency.service";
 import { BulkPaymentLinksController } from "./bulk-payment-links.controller";
 import { BulkPaymentLinksService } from "./bulk-payment-links.service";
 import { RecurringPaymentsController } from "./recurring-payments.controller";
@@ -9,6 +10,9 @@ import { RecurringPaymentsService } from "./recurring-payments.service";
 import { RecurringPaymentsScheduler } from "./recurring-payments.scheduler";
 import { RecurringPaymentsRepository } from "./recurring-payments.repository";
 import { RecurringPaymentProcessor } from "../stellar/recurring-payment-processor";
+import { RecurringLinkTemplateService } from "./recurring-link-template.service";
+import { RecurringLinkTemplateRepository } from "./recurring-link-template.repository";
+import { RecurringLinkTemplateScheduler } from "./recurring-link-template.scheduler";
 import { PaymentLinkController } from "./payment-link.controller";
 import { PaymentLinkService } from "./payment-link.service";
 import { PaymentLinkExpiryService } from './payment-link-expiry.service';
@@ -33,15 +37,20 @@ import { UsernamesModule } from "../usernames/usernames.module";
     BulkPaymentLinksController,
     RecurringPaymentsController,
     PaymentLinkController,
+    MerchantPaymentPreferencesController,
   ],
   providers: [
     LinksService,
+    LinkMetadataIdempotencyService,
     PaymentLinkExpiryService,
     BulkPaymentLinksService,
     RecurringPaymentsService,
     RecurringPaymentsScheduler,
     RecurringPaymentsRepository,
     RecurringPaymentProcessor,
+    RecurringLinkTemplateService,
+    RecurringLinkTemplateRepository,
+    RecurringLinkTemplateScheduler,
     PaymentLinkService,
     {
       provide: PAYMENT_LINKS_REPOSITORY,
@@ -55,6 +64,9 @@ import { UsernamesModule } from "../usernames/usernames.module";
     BulkPaymentLinksService,
     RecurringPaymentsRepository,
     RecurringPaymentProcessor,
+    RecurringLinkTemplateService,
+    RecurringLinkTemplateRepository,
+    RecurringLinkTemplateScheduler,
     PaymentLinkService,
   ],
   imports: [

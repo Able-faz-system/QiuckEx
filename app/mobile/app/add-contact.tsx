@@ -3,7 +3,7 @@ import { StrKey } from "@stellar/stellar-base";
 import { View, Text, TextInput, TouchableOpacity, StyleSheet, Alert, ScrollView } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { useRouter } from "expo-router";
-import { saveContact } from "../services/contacts";
+import { isValidContactAddress, saveContact } from "../services/contacts";
 import { TagSelector, ContactTag } from "../components/TagSelector";
 import { useTheme } from "../src/theme/ThemeContext";
 
@@ -41,7 +41,7 @@ export default function AddContactScreen() {
         address: trimmedAddress,
         nickname: nickname.trim() || `Contact_${Date.now()}`,
         tags: selectedTags,
-      } as any);
+      });
       router.replace("/contacts");
     } catch (e) {
       Alert.alert("Error", "Failed to save contact");

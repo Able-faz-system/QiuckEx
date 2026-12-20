@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { QRPreview } from "@/components/QRPreview";
+import { PaymentWizard } from "@/components/PaymentWizard/PaymentWizard";
 import { NetworkBadge } from "@/components/NetworkBadge";
 import { useApi } from "@/hooks/useApi";
 import { getQuickexApiBase } from "@/lib/api";
@@ -29,9 +30,28 @@ import {
 } from "./bulk-invoicing";
 import '@/lib/i18n';
 import { useTranslation } from 'react-i18next';
+import {
+  MAX_MEMO_LENGTH,
+  clearFormDraft,
+  formatIssuerPreview,
+  getVerifiedAssetOptions,
+  GeneratorFormDraft,
+  isCustomAssetUnverified,
+  isFormDraftWorthSaving,
+  readDraftLinks,
+  readFormDraft,
+  saveDraftLink,
+  saveFormDraft,
+  validateAmountInput,
+  validatePaymentLinkPreview,
+  validateMemoInput,
+} from '@/lib/linkGenerator';
+import { notifyLinkCreated } from '@/lib/cacheInvalidation';
+import { createSubmissionKey } from '@/lib/submissionGuard';
+import { MerchantPaymentPreferences } from '@/hooks/merchantPaymentPreferencesApi';
 
 type ValidationErrors = Partial<
-  Record<"amount" | "asset" | "destination", string>
+  Record<"amount" | "asset" | "destination" | "memo", string>
 >;
 
 type VerifiedAsset = {
@@ -69,6 +89,7 @@ type LinkMetadataSuccess = {
     amount: string;
     asset: string;
     destination?: string | null;
+    acceptedAssets?: string[] | null;
     memo: string | null;
     metadata?: Record<string, unknown>;
   };
@@ -91,6 +112,13 @@ type ComposeError = {
   error?: string;
 };
 
+type BulkRejectedRow = {
+  row: number;
+  field: string;
+  code: string;
+  message: string;
+};
+
 type BulkGenerateSuccess = {
   success: boolean;
   total: number;
@@ -104,6 +132,7 @@ type BulkGenerateSuccess = {
     destination?: string;
     referenceId?: string;
   }>;
+  rejected?: BulkRejectedRow[];
 };
 
 type BulkLinkRequestItem = {
@@ -122,6 +151,11 @@ export default function Generator() {
   const apiBase = useMemo(() => getQuickexApiBase(), []);
   const { error, loading, callApi, data } = useApi<LinkMetadataSuccess>();
   const csvInputRef = useRef<HTMLInputElement | null>(null);
+  const submissionScopeRef = useRef(
+    typeof crypto !== 'undefined' && 'randomUUID' in crypto
+      ? crypto.randomUUID()
+      : `session-${Math.random().toString(36).slice(2)}`,
+  );
 
   const [form, setForm] = useState({
     amount: "",
@@ -130,10 +164,21 @@ export default function Generator() {
   });
 
   const [recipientAssetCode, setRecipientAssetCode] = useState("USDC");
+  const [merchantAcceptedAssets, setMerchantAcceptedAssets] = useState<string[] | null>(null);
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [sourceAssetCodes, setSourceAssetCodes] = useState<Set<string>>(
     () => new Set(["XLM", "USDC"]),
   );
+  const [draftLinks, setDraftLinks] = useState<Array<{
+    id: string;
+    amount: string;
+    asset: string;
+    destination: string;
+    memo: string;
+    createdAt: string;
+  }>>([]);
+
+  const [pendingFormDraft, setPendingFormDraft] = useState<GeneratorFormDraft | null>(null);
 
   const [verifiedAssets, setVerifiedAssets] = useState<VerifiedAsset[]>([]);
   const [assetsLoading, setAssetsLoading] = useState(true);
@@ -171,6 +216,7 @@ export default function Generator() {
   const [bulkResult, setBulkResult] = useState<BulkGenerateSuccess | null>(null);
   const [bulkProgress, setBulkProgress] = useState(0);
   const [bulkSource, setBulkSource] = useState<"directory" | "csv" | null>(null);
+  const [bulkSourceRows, setBulkSourceRows] = useState<number[]>([]);
   const [csvDragActive, setCsvDragActive] = useState(false);
   const [csvFileName, setCsvFileName] = useState("");
   const [csvFileErrors, setCsvFileErrors] = useState<string[]>([]);
@@ -250,14 +296,113 @@ export default function Generator() {
     window.localStorage.setItem(CUSTOMER_STORAGE_KEY, JSON.stringify(customers));
   }, [customers]);
 
-  const recipientRef = useMemo(() => {
-    const a = verifiedAssets.find(
-      (x) => x.code.toUpperCase() === recipientAssetCode.toUpperCase(),
+  useEffect(() => {
+    try {
+      setDraftLinks(readDraftLinks(window.localStorage));
+    } catch {
+      setDraftLinks([]);
+    }
+  }, []);
+
+  useEffect(() => {
+    const found = readFormDraft(window.localStorage);
+    if (found) {
+      setPendingFormDraft(found);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (pendingFormDraft) {
+      // Don't overwrite the stored draft while its restore prompt is unanswered.
+      return;
+    }
+    const handle = window.setTimeout(() => {
+      if (!isFormDraftWorthSaving({ amount: form.amount, memo: form.memo })) {
+        clearFormDraft(window.localStorage);
+        return;
+      }
+      saveFormDraft(
+        {
+          amount: form.amount,
+          asset: recipientAssetCode,
+          memo: form.memo,
+          displayOptions: { advancedOpen, slippagePct },
+        },
+        window.localStorage,
+      );
+    }, 500);
+    return () => window.clearTimeout(handle);
+  }, [form.amount, form.memo, recipientAssetCode, advancedOpen, slippagePct, pendingFormDraft]);
+
+  const restoreFormDraft = useCallback(() => {
+    if (!pendingFormDraft) return;
+    setForm((prev) => ({ ...prev, amount: pendingFormDraft.amount, memo: pendingFormDraft.memo }));
+    setRecipientAssetCode(pendingFormDraft.asset);
+    setAdvancedOpen(pendingFormDraft.displayOptions.advancedOpen);
+    setSlippagePct(pendingFormDraft.displayOptions.slippagePct);
+    setPendingFormDraft(null);
+  }, [pendingFormDraft]);
+
+  const discardFormDraft = useCallback(() => {
+    clearFormDraft(window.localStorage);
+    setPendingFormDraft(null);
+  }, []);
+
+  const assetOptions = useMemo(
+    () => getVerifiedAssetOptions(verifiedAssets),
+    [verifiedAssets],
+  );
+
+  useEffect(() => {
+    if (!assetOptions.length) {
+      return;
+    }
+
+    const currentExists = assetOptions.some(
+      (asset) => asset.code.toUpperCase() === recipientAssetCode.toUpperCase(),
     );
+    if (!currentExists) {
+      setRecipientAssetCode(assetOptions[0].code);
+    }
+  }, [assetOptions, recipientAssetCode]);
+
+  useEffect(() => {
+    setMerchantAcceptedAssets(null);
+    setRecipientAssetCode("USDC");
+    if (!/^G[A-Z2-7]{55}$/.test(form.destination)) return;
+    let active = true;
+    const url = new URL(`${apiBase}/merchant/payment-preferences`);
+    url.searchParams.set('publicKey', form.destination);
+    void fetch(url.toString(), { cache: 'no-store' })
+      .then(async (response) => response.ok ? response.json() : null)
+      .then((result: { preferences?: MerchantPaymentPreferences } | null) => {
+        const preferences = result?.preferences;
+        if (!active || !preferences || preferences.version < 1) return;
+        setMerchantAcceptedAssets(preferences.acceptedAssets);
+        setRecipientAssetCode(preferences.settlementAsset);
+      })
+      .catch(() => {
+        if (active) setMerchantAcceptedAssets(null);
+      });
+    return () => {
+      active = false;
+    };
+  }, [apiBase, form.destination]);
+
+  const selectedRecipientAsset = useMemo(
+    () =>
+      verifiedAssets.find(
+        (x) => x.code.toUpperCase() === recipientAssetCode.toUpperCase(),
+      ) ?? null,
+    [verifiedAssets, recipientAssetCode],
+  );
+
+  const recipientRef = useMemo(() => {
+    const a = selectedRecipientAsset;
     return a
       ? { code: a.code, issuer: a.issuer ?? undefined }
       : { code: recipientAssetCode };
-  }, [verifiedAssets, recipientAssetCode]);
+  }, [selectedRecipientAsset, recipientAssetCode]);
 
   const sourceRefsForPreview = useMemo(() => {
     const refs: { code: string; issuer?: string }[] = [];
@@ -343,12 +488,42 @@ export default function Generator() {
     return () => window.clearInterval(interval);
   }, [advancedOpen, quoteFetchedAt]);
 
+  // A stable key per payload lets a retry after a timeout reuse the original
+  // operation instead of creating a confusing duplicate link request.
+  const submissionKey = useMemo(
+    () =>
+      createSubmissionKey(
+        {
+          amount: Number(form.amount),
+          asset: recipientAssetCode,
+          destination: form.destination,
+          memo: form.memo,
+          acceptedAssets: merchantAcceptedAssets ?? [],
+        },
+        submissionScopeRef.current,
+      ),
+    [
+      form.amount,
+      form.destination,
+      form.memo,
+      recipientAssetCode,
+      merchantAcceptedAssets,
+    ],
+  );
+
   const validate = () => {
     const newErrors: ValidationErrors = {};
-    if (!form.amount) {
-      newErrors.amount = t('amountRequired');
-    } else if (Number.isNaN(Number(form.amount))) {
-      newErrors.amount = t('enterValidNumber');
+    const previewValidation = validatePaymentLinkPreview({
+      amount: form.amount,
+      asset: recipientAssetCode,
+      destination: form.destination,
+      memo: form.memo,
+    });
+    if (!previewValidation.valid) {
+      if (previewValidation.errors.amount) newErrors.amount = previewValidation.errors.amount;
+      if (previewValidation.errors.asset) newErrors.asset = previewValidation.errors.asset;
+      if (previewValidation.errors.destination) newErrors.destination = previewValidation.errors.destination;
+      if (previewValidation.errors.memo) newErrors.memo = previewValidation.errors.memo;
     }
     if (!form.destination) {
       newErrors.destination = t('destinationRequired');
@@ -358,6 +533,27 @@ export default function Generator() {
     }
     return newErrors;
   };
+
+  const handleAmountChange = (value: string) => {
+    setForm((current) => ({ ...current, amount: value }));
+    const amountCheck = validateAmountInput(value);
+    setErrors((current) => ({
+      ...current,
+      amount: amountCheck.valid ? undefined : amountCheck.message,
+    }));
+  };
+
+  const handleMemoChange = (value: string) => {
+    setForm((current) => ({ ...current, memo: value.slice(0, MAX_MEMO_LENGTH) }));
+    const memoCheck = validateMemoInput(value);
+    setErrors((current) => ({
+      ...current,
+      memo: memoCheck.valid ? undefined : memoCheck.message,
+    }));
+  };
+
+  const memoCharacterCount = form.memo.length;
+  const memoRemaining = MAX_MEMO_LENGTH - memoCharacterCount;
 
   const linkData = useMemo(() => {
     if (!form.amount || !recipientAssetCode || !form.destination) {
@@ -394,6 +590,55 @@ export default function Generator() {
     sourceAssetCodes,
   ]);
 
+  const handleSaveDraft = () => {
+    const validation = validate();
+    setErrors(validation);
+    if (Object.keys(validation).length > 0) {
+      return;
+    }
+
+    if (typeof window === 'undefined') {
+      return;
+    }
+
+    const nextDraft = {
+      id: `draft-${Date.now()}`,
+      amount: form.amount,
+      asset: recipientAssetCode,
+      destination: form.destination,
+      memo: form.memo,
+      createdAt: new Date().toISOString(),
+    };
+
+    const stored = saveDraftLink(nextDraft, window.localStorage);
+    setDraftLinks(stored);
+    notifyLinkCreated({ linkId: nextDraft.id, username: form.destination });
+  };
+
+  const handleShareGeneratedLink = async () => {
+    const shareTarget = canonicalPreview ?? linkData;
+    if (!shareTarget) {
+      return;
+    }
+
+    try {
+      if (typeof navigator !== 'undefined' && navigator.share) {
+        await navigator.share({
+          title: 'QuickEx payment link',
+          text: shareTarget,
+          url: shareTarget,
+        });
+        return;
+      }
+
+      if (typeof navigator !== 'undefined' && navigator.clipboard) {
+        await navigator.clipboard.writeText(shareTarget);
+      }
+    } catch {
+      // Ignore share aborts and use the copied fallback state as necessary.
+    }
+  };
+
   const handleSubmit = () => {
     const validation = validate();
     setErrors(validation);
@@ -411,12 +656,16 @@ export default function Generator() {
     callApi(async () => {
       const res = await fetch(`${apiBase}/links/metadata`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          "Idempotency-Key": submissionKey,
+        },
         body: JSON.stringify({
           amount: Number(form.amount),
           asset: recipientAssetCode,
           destination: form.destination,
           memo: form.memo || undefined,
+          acceptedAssets: merchantAcceptedAssets ?? undefined,
         }),
       });
       const json = await res.json();
@@ -428,7 +677,7 @@ export default function Generator() {
         throw new Error(typeof msg === "string" ? msg : "Request failed");
       }
       return json as LinkMetadataSuccess;
-    });
+    }, submissionKey);
   };
 
   const runPreflight = async () => {
@@ -720,11 +969,13 @@ export default function Generator() {
     async (
       linksPayload: BulkLinkRequestItem[],
       source: "directory" | "csv",
+      sourceRows?: number[],
     ) => {
       setBulkLoading(true);
       setBulkError(null);
       setBulkResult(null);
       setBulkSource(source);
+      setBulkSourceRows(sourceRows ?? []);
       setBulkProgress(6);
 
       const progressTimer = window.setInterval(() => {
@@ -746,6 +997,7 @@ export default function Generator() {
         window.clearInterval(progressTimer);
         setBulkProgress(100);
         setBulkResult(payload);
+        notifyLinkCreated();
       } catch (generationError) {
         window.clearInterval(progressTimer);
         setBulkProgress(0);
@@ -774,9 +1026,21 @@ export default function Generator() {
 
   const loadCsvFile = useCallback(
     (file: File) => {
+      if (!file.name.toLowerCase().endsWith(".csv")) {
+        setCsvFileName(file.name);
+        setCsvFileErrors(["Choose a file with a .csv extension."]);
+        setCsvRows([]);
+        return;
+      }
+
       const reader = new FileReader();
       reader.onload = () => {
         applyCsvContents(String(reader.result ?? ""), file.name);
+      };
+      reader.onerror = () => {
+        setCsvFileName(file.name);
+        setCsvFileErrors(["The CSV file could not be read."]);
+        setCsvRows([]);
       };
       reader.readAsText(file);
     },
@@ -847,6 +1111,7 @@ export default function Generator() {
     await submitBulkLinks(
       validCsvRows.map((row) => toBulkLinkPayloadFromCsvRow(row)),
       "csv",
+      validCsvRows.map((row) => row.sourceRow),
     );
   };
 
@@ -907,7 +1172,41 @@ export default function Generator() {
           </p>
         </header>
 
-        <div className="grid grid-cols-1 xl:grid-cols-[1.2fr_0.8fr] gap-12 xl:gap-20 max-w-7xl">
+        {pendingFormDraft && (
+          <div
+            role="alert"
+            className="mb-8 max-w-3xl rounded-2xl border border-indigo-400/40 bg-indigo-500/10 p-5 flex flex-wrap items-center justify-between gap-4"
+          >
+            <p className="text-sm text-muted">
+              You have an unfinished payment link draft from{' '}
+              {new Date(pendingFormDraft.savedAt).toLocaleString()}. Restore it?
+            </p>
+            <div className="flex gap-2">
+              <button
+                type="button"
+                onClick={restoreFormDraft}
+                className={`px-4 py-2 rounded-xl text-sm font-bold bg-indigo-500 text-white hover:bg-indigo-400 transition ${FOCUS_RING_CLASS}`}
+              >
+                Restore draft
+              </button>
+              <button
+                type="button"
+                onClick={discardFormDraft}
+                className={`px-4 py-2 rounded-xl text-sm font-bold border border-border-strong text-muted hover:text-foreground transition ${FOCUS_RING_CLASS}`}
+              >
+                Discard
+              </button>
+            </div>
+          </div>
+        )}
+
+        <PaymentWizard />
+
+        <details className="mt-10 max-w-7xl border-t border-border-strong pt-5">
+          <summary className="cursor-pointer text-sm font-semibold text-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-300">
+            Open advanced payment builder
+          </summary>
+        <div className="mt-6 grid grid-cols-1 xl:grid-cols-[1.2fr_0.8fr] gap-12 xl:gap-20 max-w-7xl">
           <div className="space-y-12">
             <section className="space-y-6">
               <div>
@@ -924,9 +1223,7 @@ export default function Generator() {
                       type="number"
                       placeholder={t('amountPlaceholder')}
                       value={form.amount}
-                      onChange={(e) =>
-                        setForm({ ...form, amount: e.target.value })
-                      }
+                      onChange={(e) => handleAmountChange(e.target.value)}
                       aria-invalid={Boolean(errors.amount)}
                       aria-describedby={errors.amount ? "generator-amount-error" : undefined}
                       className={`w-full bg-transparent p-6 sm:p-8 text-3xl sm:text-5xl font-black placeholder:text-subtle ${FOCUS_RING_CLASS}`}
@@ -944,7 +1241,11 @@ export default function Generator() {
                             type="button"
                             onClick={() => setRecipientAssetCode(a.code)}
                             aria-pressed={recipientAssetCode === a.code}
-                            aria-label={`Set recipient asset to ${a.code}`}
+                            aria-label={
+                              isCustomAssetUnverified(a)
+                                ? `Set recipient asset to ${a.code} (unverified issuer)`
+                                : `Set recipient asset to ${a.code}`
+                            }
                             className={`
                             px-3 py-2 text-xs sm:text-sm rounded-xl transition ${FOCUS_RING_CLASS}
                             ${
@@ -955,6 +1256,12 @@ export default function Generator() {
                           `}
                           >
                             {a.code}
+                            {isCustomAssetUnverified(a) && (
+                              <span aria-hidden="true" className="text-amber-400">
+                                {" "}
+                                ⚠
+                              </span>
+                            )}
                           </button>
                         ))
                       )}
@@ -1000,11 +1307,33 @@ export default function Generator() {
                 <input
                   id="generator-memo"
                   type="text"
+                  maxLength={MAX_MEMO_LENGTH}
                   placeholder={t('memoPlaceholder')}
                   value={form.memo}
-                  onChange={(e) => setForm({ ...form, memo: e.target.value })}
+                  onChange={(e) => handleMemoChange(e.target.value)}
                   className={`w-full bg-card/30 border border-border-strong rounded-3xl p-5 font-bold mt-2 placeholder:text-subtle ${FOCUS_RING_CLASS}`}
                 />
+                {errors.memo && (
+                  <p role="alert" className="text-red-400 text-xs mt-1">
+                    {errors.memo}
+                  </p>
+                )}
+                <div className="mt-2 flex justify-between text-[11px] uppercase tracking-[0.2em] text-muted">
+                  <span>Memo</span>
+                  <span className={memoRemaining < 0 ? 'text-red-400' : ''}>{memoCharacterCount}/{MAX_MEMO_LENGTH}</span>
+                </div>
+                {!pendingFormDraft && isFormDraftWorthSaving({ amount: form.amount, memo: form.memo }) && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      discardFormDraft();
+                      setForm((prev) => ({ ...prev, amount: '', memo: '' }));
+                    }}
+                    className={`mt-3 text-xs font-bold text-muted hover:text-foreground underline ${FOCUS_RING_CLASS}`}
+                  >
+                    Clear saved draft
+                  </button>
+                )}
               </div>
 
               <div className="rounded-3xl border border-border-strong bg-background/30 p-6 space-y-4">
@@ -1040,12 +1369,13 @@ export default function Generator() {
                         }
                         className={`w-full bg-card border border-border-strong rounded-2xl p-4 font-bold ${FOCUS_RING_CLASS}`}
                       >
-                        {verifiedAssets.map((a) => (
+                        {assetOptions.map((a) => (
                           <option key={a.code} value={a.code}>
                             {a.code}
                             {a.type !== "native" && a.issuer
-                              ? ` (${a.issuer.slice(0, 4)}…)`
+                              ? ` (${formatIssuerPreview(a.issuer)})`
                               : ""}
+                            {isCustomAssetUnverified(a) ? " • Unverified" : ""}
                           </option>
                         ))}
                       </select>
@@ -1053,6 +1383,42 @@ export default function Generator() {
                         <p role="alert" className="text-red-400 text-xs mt-2">
                           {errors.asset}
                         </p>
+                      )}
+                      {selectedRecipientAsset && selectedRecipientAsset.type !== "native" && selectedRecipientAsset.issuer && (
+                        <div
+                          data-testid="asset-issuer-details"
+                          className="mt-3 rounded-2xl border border-border-strong bg-background/40 p-4 space-y-2"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-xs font-bold uppercase tracking-wider text-muted">
+                              Issuer
+                            </span>
+                            {isCustomAssetUnverified(selectedRecipientAsset) ? (
+                              <span className="px-2 py-0.5 rounded-full text-[11px] font-black uppercase bg-amber-500/20 text-amber-400 border border-amber-400/40">
+                                Unverified
+                              </span>
+                            ) : (
+                              <span className="px-2 py-0.5 rounded-full text-[11px] font-black uppercase bg-success/20 text-success border border-success/40">
+                                Verified
+                              </span>
+                            )}
+                          </div>
+                          <div className="flex items-center justify-between gap-3">
+                            <code className="text-xs font-mono break-all text-foreground">
+                              {selectedRecipientAsset.issuer}
+                            </code>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                void navigator.clipboard?.writeText(selectedRecipientAsset.issuer ?? "")
+                              }
+                              aria-label="Copy issuer address"
+                              className={`shrink-0 px-3 py-1.5 rounded-xl text-xs font-bold border border-border-strong text-muted hover:text-foreground transition ${FOCUS_RING_CLASS}`}
+                            >
+                              Copy
+                            </button>
+                          </div>
+                        </div>
                       )}
                     </div>
 
@@ -1064,7 +1430,7 @@ export default function Generator() {
                         {t('allowedSourceAssetsDescription')}
                       </p>
                       <div className="flex flex-wrap gap-2">
-                        {verifiedAssets.map((a) => {
+                        {assetOptions.map((a) => {
                           const on = sourceAssetCodes.has(a.code);
                           return (
                             <button
@@ -1294,22 +1660,40 @@ export default function Generator() {
               </div>
             </section>
 
-            <button
-              type="button"
-              onClick={handleSubmit}
-              disabled={loading}
-              className={`w-full py-6 bg-card text-foreground text-3xl font-black rounded-3xl hover:bg-surface-strong active:scale-95 transition disabled:opacity-60 ${FOCUS_RING_CLASS}`}
-            >
-              {loading ? "Generating…" : "Generate Payment Link"}
-            </button>
+            <div className="flex flex-col gap-3 sm:flex-row">
+              <button
+                type="button"
+                onClick={handleSaveDraft}
+                className={`flex-1 py-4 bg-surface border border-border-strong text-foreground text-lg font-black rounded-3xl hover:bg-card/10 transition ${FOCUS_RING_CLASS}`}
+              >
+                Save draft
+              </button>
+              <button
+                type="button"
+                onClick={handleSubmit}
+                disabled={loading}
+                aria-busy={loading}
+                className={`flex-[2] py-6 bg-card text-foreground text-3xl font-black rounded-3xl hover:bg-surface-strong active:scale-95 transition disabled:opacity-60 ${FOCUS_RING_CLASS}`}
+              >
+                {loading ? "Generating…" : "Generate Payment Link"}
+              </button>
+            </div>
             {error && (
               <p role="alert" className="text-red-400 text-sm text-center">{error}</p>
             )}
           </div>
 
           <div className="space-y-12">
-            <div className="w-full max-w-sm mx-auto">
+            <div className="w-full max-w-sm mx-auto space-y-4">
               <QRPreview value={linkData} />
+              <button
+                type="button"
+                onClick={() => void handleShareGeneratedLink()}
+                disabled={!canonicalPreview}
+                className={`w-full rounded-2xl border border-border-strong bg-surface px-4 py-3 text-sm font-black uppercase tracking-[0.2em] text-foreground hover:bg-card/10 disabled:cursor-not-allowed disabled:opacity-50 ${FOCUS_RING_CLASS}`}
+              >
+                Share generated link
+              </button>
             </div>
 
             <div className="space-y-4 p-8 rounded-3xl bg-card border border-border backdrop-blur-xl">
@@ -1339,8 +1723,46 @@ export default function Generator() {
                 Copy canonical params
               </button>
             </div>
+
+            <div className="space-y-3 p-6 rounded-3xl bg-card border border-border backdrop-blur-xl">
+              <div className="flex items-center justify-between gap-3">
+                <h3 className="text-sm font-black uppercase tracking-widest text-muted">Saved drafts</h3>
+                <span className="text-[10px] text-subtle">{draftLinks.length} saved</span>
+              </div>
+              {draftLinks.length === 0 ? (
+                <p className="text-sm text-subtle">No draft links yet.</p>
+              ) : (
+                <ul className="space-y-2">
+                  {draftLinks.map((draft) => (
+                    <li key={draft.id} className="rounded-2xl border border-border bg-background/20 p-3">
+                      <div className="flex items-center justify-between gap-3">
+                        <div>
+                          <p className="text-sm font-bold text-foreground">{draft.amount} {draft.asset}</p>
+                          <p className="text-[11px] text-subtle">{draft.destination.slice(0, 12)}… · {new Date(draft.createdAt).toLocaleDateString()}</p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setForm({
+                              amount: draft.amount,
+                              destination: draft.destination,
+                              memo: draft.memo,
+                            });
+                            setRecipientAssetCode(draft.asset);
+                          }}
+                          className={`rounded-lg border border-border-strong px-2 py-1 text-[10px] font-bold uppercase tracking-[0.2em] text-muted ${FOCUS_RING_CLASS}`}
+                        >
+                          Restore
+                        </button>
+                      </div>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
           </div>
         </div>
+        </details>
 
         {bulkInvoicingEnabled && (
           <section className="mt-20 max-w-7xl space-y-8">
@@ -1603,10 +2025,15 @@ export default function Generator() {
             {bulkResult && bulkSource === "csv" && (
               <div className="mt-8 rounded-[32px] border border-emerald-300/25 bg-success-soft p-6">
                 <p className="text-xs font-black uppercase tracking-widest text-success">
-                  Batch Success
+                  {bulkResult.rejected && bulkResult.rejected.length > 0
+                    ? "Batch Completed With Errors"
+                    : "Batch Success"}
                 </p>
                 <h4 className="mt-2 text-2xl font-black text-foreground">
                   {bulkResult.total} payment link{bulkResult.total === 1 ? "" : "s"} generated
+                  {bulkResult.rejected && bulkResult.rejected.length > 0
+                    ? `, ${bulkResult.rejected.length} row${bulkResult.rejected.length === 1 ? "" : "s"} rejected`
+                    : ""}
                 </h4>
                 <p className="mt-2 max-w-2xl text-sm text-success/80">
                   Review the exported CSV or copy individual links from the generated output panel below.
@@ -1633,6 +2060,33 @@ export default function Generator() {
                     Copy all links
                   </button>
                 </div>
+
+                {bulkResult.rejected && bulkResult.rejected.length > 0 && (
+                  <div className="mt-6 rounded-2xl border border-red-500/20 bg-background/40 p-4">
+                    <p className="text-xs font-black uppercase tracking-widest text-danger">
+                      Rejected rows ({bulkResult.rejected.length})
+                    </p>
+                    <ul className="mt-3 space-y-2">
+                      {bulkResult.rejected.map((rejection, idx) => {
+                        const sourceRow =
+                          bulkSourceRows[rejection.row - 1] ?? rejection.row;
+                        return (
+                          <li
+                            key={`${rejection.row}-${idx}`}
+                            className="rounded-xl bg-card px-3 py-2 text-xs text-foreground"
+                          >
+                            <span className="font-black">Row {sourceRow}</span>
+                            <span className="text-subtle"> · field "{rejection.field}"</span>
+                            <span className="ml-2 rounded-full bg-danger/10 px-2 py-0.5 font-mono text-[10px] text-danger">
+                              {rejection.code}
+                            </span>
+                            <p className="mt-1 text-subtle">{rejection.message}</p>
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  </div>
+                )}
               </div>
             )}
           </div>

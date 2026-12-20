@@ -53,8 +53,19 @@ pub fn register_hook(env: &Env, hook_contract: Address) -> Result<(), QuickexErr
     if hooks.contains(hook_contract.clone()) {
         return Err(QuickexError::HookAlreadyRegistered);
     }
-    hooks.push_back(hook_contract);
+
+    validate_hook_contract(env, &hook_contract)?;
+
+    hooks.push_back(hook_contract.clone());
     storage::set_registered_hooks(env, &hooks);
+    log_hook_event(env, "HookRegistered", &hook_contract, true);
+    Ok(())
+}
+
+fn validate_hook_contract(env: &Env, hook_contract: &Address) -> Result<(), QuickexError> {
+    if *hook_contract == env.current_contract_address() {
+        return Err(QuickexError::InvalidAmount);
+    }
     Ok(())
 }
 
@@ -73,6 +84,7 @@ pub fn unregister_hook(env: &Env, hook_contract: Address) -> Result<(), QuickexE
         return Err(QuickexError::HookNotRegistered);
     }
     storage::set_registered_hooks(env, &updated);
+    log_hook_event(env, "HookUnregistered", &hook_contract, true);
     Ok(())
 }
 
@@ -155,4 +167,10 @@ pub fn invoke_hooks(
         }
     }
     storage::set_reentrancy_guard(env, &false);
+}
+
+fn log_hook_event(env: &Env, event_type: &str, hook_contract: &Address, _is_success: bool) {
+    let event_symbol = Symbol::new(env, event_type);
+    env.events().publish((Symbol::new(env, "HookEvent"), event_symbol), hook_contract.clone());
+    let _ = _is_success;
 }

@@ -1,21 +1,20 @@
-# QuickEx API — Error Contract & Troubleshooting Guide
+# Backend Error Codes
 
-Every non-2xx response from the QuickEx backend follows a single JSON shape.
-Clients can rely on this contract for all key flows.
+Stable, machine-readable error codes returned by the QuickEx backend. Clients
+should branch on `code` (never on the human-readable `message`), which is
+considered part of the public API contract.
 
-**Last Updated:** April 2026 | **Version:** 2.0.0
+## Envelope
 
-## Response Shape
+All error responses share the same shape:
 
 ```json
 {
-  "success": false,
   "error": {
-    "code": "ERROR_CODE",
-    "message": "Human-readable description",
-    "request_id": "uuid-v4",
-    "fields": { "fieldName": ["validation message"] },
-    "details": {}
+    "code": "WALLETCONNECT_SESSION_EXPIRED",
+    "message": "WalletConnect session has expired.",
+    "details": { "sessionId": "..." },
+    "requestId": "..."
   }
 }
 ```
@@ -40,6 +39,20 @@ request header. The resolved value is echoed back in:
 - `x-correlation-id` response header (legacy alias)
 - `error.request_id` JSON field
 - All server-side log entries for that request
+
+### Correlation ID guarantees
+
+- **Every response carries `X-Correlation-ID`.** The header is present on all
+  responses — both success and error — not just on error envelopes.
+- **Inbound IDs are validated against a strict allowlist.** A client-supplied
+  `x-request-id` / `x-correlation-id` is only accepted if it matches the
+  allowed format (UUID v4, or the documented opaque token pattern). Anything
+  outside the allowlist is rejected as a correlation ID.
+- **Malformed IDs are replaced with a server-generated UUID.** If the inbound
+  value fails validation, the server discards it and generates a fresh UUID v4
+  instead of echoing the untrusted value back. The replacement is what appears
+  in `X-Correlation-ID`, `x-request-id`, `error.request_id`, and the logs.
+=======
 
 ---
 
@@ -108,6 +121,8 @@ request header. The resolved value is echoed back in:
 
 | Code | HTTP Status | Description |
 |---|---|---|
+| `NOTIFICATION_UNAUTHORIZED` | 401 / 403 | Notification request has no wallet selector or conflicts with the request identity |
+| `NOTIFICATIONS_UNAVAILABLE` | 503 | Notification storage is temporarily unavailable |
 | `WEBHOOK_NOT_FOUND` | 404 | Webhook endpoint does not exist |
 | `WEBHOOK_DELIVERY_FAILED` | 502 | Webhook could not be delivered after retries |
 
@@ -547,6 +562,53 @@ const response = await fetch('http://localhost:3000/api-keys', {
 
 ---
 
+### Asset Listing (`asset-listing`)
+
+| Code | HTTP Status | Description |
+|---|---|---|
+| `ASSET_LISTING_UNAUTHORIZED` | 403 | Missing or insufficient scope (admin key required) |
+| `ASSET_NOT_FOUND` | 404 | Unknown `code` / `issuer` pair |
+| `ASSET_LISTING_EVIDENCE_INCOMPLETE` | 422 | Tier requirements unmet (or an unknown trigger was supplied) |
+| `ASSET_LISTING_EVIDENCE_EXPIRED` | 422 | Evidence past its `maxAgeDays` (inclusive boundary) |
+| `ASSET_LISTING_INVALID_TRANSITION` | 422 | Transition not in the published policy's transition table |
+| `ASSET_LISTING_COOLING_OFF_ACTIVE` | 409 | Re-listing attempted inside the 30-day cooling-off window |
+| `ASSET_LISTING_IDEMPOTENCY_CONFLICT` | 409 | `Idempotency-Key` reused with a different payload |
+| `ASSET_LISTING_DECISIONS_DISABLED` | 403 | `assets.listing_decisions` flag off (expected on mainnet) |
+| `ASSET_LISTING_REGISTRY_UNAVAILABLE` | 503 | Registry/evidence store unreachable; the policy refuses to fail open |
+
+Policy of record: [../../docs/policies/ASSET-LISTING-POLICY.md](../../docs/policies/ASSET-LISTING-POLICY.md).
+
+### Privacy: retention & deletion (`privacy`)
+
+| Code | HTTP Status | Description |
+|---|---|---|
+| `DELETION_INTAKE_DISABLED` | 403 | `privacy.deletion_requests` flag off |
+| `DELETION_SUBJECT_NOT_FOUND` | 404 | Subject cannot be resolved to a known Stellar public key |
+| `DELETION_CHALLENGE_UNKNOWN` | 404 | Challenge id unknown, purged, or the request id does not exist |
+| `DELETION_CHALLENGE_EXPIRED` | 410 | Challenge past `expiresAt` (TTL 900s) |
+| `DELETION_SIGNATURE_INVALID` | 401 | Signature does not verify against the subject key |
+| `DELETION_REQUEST_DUPLICATE` | 409 | A live request already exists for the subject; existing `requestId` in `details` |
+| `DELETION_IDEMPOTENCY_CONFLICT` | 409 | `Idempotency-Key` reused with a different payload |
+| `DELETION_HOLD_ACTIVE` | 409 | At least one category is under a hold (per-category detail included) |
+| `DELETION_NOT_CANCELLABLE` | 409 | Cancellation after the cooling-off window or once execution began |
+| `DELETION_ALREADY_EXECUTED` | 409 | The request already completed |
+| `RETENTION_SWEEP_DISABLED` | 403 | `privacy.retention_sweep` flag off |
+| `RETENTION_STORE_UNAVAILABLE` | 503 | Store unreachable; nothing was persisted or deleted |
+| `RETENTION_POLICY_UNAVAILABLE` | 503 | Schedule/salt unavailable (e.g. missing `PRIVACY_SUBJECT_HASH_SALT` in production) |
+
+Policy of record: [../../docs/policies/DATA-RETENTION-PRIVACY-POLICY.md](../../docs/policies/DATA-RETENTION-PRIVACY-POLICY.md).
+
+### API compatibility (`api-compatibility`)
+
+| Code | HTTP Status | Description |
+|---|---|---|
+| `API_COMPATIBILITY_BREAKING_CHANGE` | 422 | The proposed change removes or alters a field/endpoint in a way that breaks the published compatibility baseline |
+| `API_COMPATIBILITY_BASELINE_UNAVAILABLE` | 503 | The stored compatibility baseline could not be loaded, so the check cannot be evaluated |
+| `API_COMPATIBILITY_INVALID_SPEC` | 400 | The supplied OpenAPI specification could not be parsed or is missing required structure |
+| `API_COMPATIBILITY_CHECK_DISABLED` | 403 | `api.compatibility_check` flag off; the check refuses to run |
+
+Policy of record: [../../docs/policies/API-COMPATIBILITY-POLICY.md](../../docs/policies/API-COMPATIBILITY-POLICY.md).
+
 ## HTTP Status Code Summary
 
 | Status | Meaning | Common Codes |
@@ -556,12 +618,12 @@ const response = await fetch('http://localhost:3000/api-keys', {
 | 204 | No Content | Successful DELETE operations |
 | 400 | Bad Request | `VALIDATION_ERROR`, `USERNAME_INVALID`, `STELLAR_INVALID_*` |
 | 401 | Unauthorized | `UNAUTHORIZED` |
-| 403 | Forbidden | `FORBIDDEN`, `USERNAME_LIMIT_EXCEEDED` |
+| 403 | Forbidden | `FORBIDDEN`, `USERNAME_LIMIT_EXCEEDED`, `PROFILE_NOT_OWNED` |
 | 404 | Not Found | `NOT_FOUND`, `USERNAME_NOT_FOUND`, `LINK_NOT_FOUND` |
-| 409 | Conflict | `USERNAME_TAKEN`, `LINK_ALREADY_PAID`, `LISTING_ALREADY_ACTIVE` |
+| 409 | Conflict | `USERNAME_TAKEN`, `LINK_ALREADY_PAID`, `LISTING_ALREADY_ACTIVE`, `PROFILE_CONFLICT`, `PROFILE_IDEMPOTENCY_CONFLICT` |
 | 410 | Gone | `LINK_EXPIRED`, `LINK_CANCELLED` |
-| 422 | Unprocessable | `STELLAR_TRANSACTION_FAILED`, `BID_BELOW_MINIMUM`, `LINK_LIMIT_EXCEEDED` |
+| 422 | Unprocessable | `STELLAR_TRANSACTION_FAILED`, `BID_BELOW_MINIMUM`, `LINK_LIMIT_EXCEEDED`, `ROTATION_OVERLAP_REQUIRED` |
 | 429 | Rate Limited | `RATE_LIMIT_EXCEEDED` |
 | 500 | Server Error | `INTERNAL_SERVER_ERROR` |
 | 502 | Bad Gateway | `STELLAR_NETWORK_ERROR`, `WEBHOOK_DELIVERY_FAILED` |
-| 503 | Unavailable | `CONTRACT_NOT_CONFIGURED`, Horizon backoff |
+| 503 | Unavailable | `CONTRACT_NOT_CONFIGURED`, `API_COMPATIBILITY_BASELINE_UNAVAILABLE`, Horizon backoff |

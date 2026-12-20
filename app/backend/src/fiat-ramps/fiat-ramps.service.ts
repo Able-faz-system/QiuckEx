@@ -34,6 +34,53 @@ function isClientError(err: unknown): boolean {
 @Injectable()
 export class FiatRampsService {
   private readonly logger = new Logger(FiatRampsService.name);
+  private readonly requestTimeoutMs = 10_000;
+
+  async getAvailableAnchors(assetCode?: string, country?: string, anchorDomain?: string) {
+    const configuredDomains = (process.env.FIAT_RAMP_ANCHOR_DOMAINS ?? '')
+      .split(',')
+      .map((domain) => domain.trim())
+      .filter(Boolean);
+    const domains = anchorDomain
+      ? [this.validateConfiguredDomain(anchorDomain)]
+      : configuredDomains;
+
+    if (domains.length === 0) {
+      return { status: 'success', data: [] };
+    }
+
+    const results = await Promise.allSettled(
+      domains.map(async (domain) => this.discoverAnchor(domain, assetCode, country)),
+    );
+    const anchors = results.flatMap((result) =>
+      result.status === 'fulfilled' && result.value ? [result.value] : [],
+    );
+
+    if (anchors.length === 0 && results.some((result) => result.status === 'rejected')) {
+      throw new BadGatewayException('Anchor discovery failed for all configured anchors');
+    }
+
+    return { status: 'success', data: anchors };
+  }
+
+  async getSep10Challenge(anchorDomain: string, userAccount: string) {
+    this.validateAccount(userAccount);
+    const anchor = await this.resolveAnchor(anchorDomain);
+    if (!anchor.toml.NETWORK_PASSPHRASE) {
+      throw new BadGatewayException('Anchor Stellar TOML is missing NETWORK_PASSPHRASE');
+    }
+    const authEndpoint = this.requireHttpsEndpoint(anchor.toml.WEB_AUTH_ENDPOINT, 'SEP-10 web auth');
+    const challengeUrl = new URL(authEndpoint);
+    challengeUrl.searchParams.set('account', userAccount);
+
+    const response = await this.fetchJson<{ transaction?: unknown }>(challengeUrl, {
+      method: 'GET',
+      headers: { Accept: 'application/json' },
+    });
+
+    if (typeof response.transaction !== 'string' || response.transaction.length === 0) {
+      throw new BadGatewayException('Anchor returned an invalid SEP-10 challenge');
+    }
 
   constructor(
     private readonly sep24Repository: Sep24TransactionRepository,

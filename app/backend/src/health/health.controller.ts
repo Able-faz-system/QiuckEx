@@ -14,6 +14,16 @@ import { RateLimitTier } from "../auth/decorators/rate-limit-group.decorator";
 export class HealthController {
   constructor(private readonly healthService: HealthService) {}
 
+  @Get("health/live")
+  @ApiOperation({
+    summary: "Liveness check",
+    description: "Returns 200 when the application process is running.",
+  })
+  @ApiResponse({ status: 200, schema: { example: { status: "ok" } } })
+  getLiveness(@Res() res: Response) {
+    return res.status(200).json({ status: "ok" });
+  }
+
   @Get("health")
   @RateLimitTier("public-read")
   @ApiOperation({
@@ -22,6 +32,7 @@ export class HealthController {
       "Returns application health status (shallow). Used for liveness probes.",
   })
   @ApiResponse({ status: 200, type: HealthResponseDto })
+  @ApiErrorResponse(500, { description: "Unexpected internal error" })
   async getHealth(@Res() res: Response) {
     const result = await this.healthService.getHealthStatus();
     return res.status(200).json(result);
@@ -41,6 +52,28 @@ export class HealthController {
     description: "Service not ready",
   })
   async getReadiness(@Res() res: Response) {
+    const result = await this.healthService.getReadinessStatus();
+
+    if (!result.ready) {
+      return res.status(503).json(result);
+    }
+
+    return res.status(200).json(result);
+  }
+
+  @Get("health/post-deploy")
+  @ApiOperation({
+    summary: "Post-deploy verification check",
+    description:
+      "Lightweight endpoint polled by the deployment script after a rollout. Returns 200 only when all dependencies are healthy; otherwise 503 with the names of failing dependencies. Used to trigger automated rollback.",
+  })
+  @ApiResponse({ status: 200, type: ReadyResponseDto })
+  @ApiResponse({
+    status: 503,
+    type: ReadyResponseDto,
+    description: "One or more dependencies unhealthy; rollback should be triggered",
+  })
+  async getPostDeployVerification(@Res() res: Response) {
     const result = await this.healthService.getReadinessStatus();
 
     if (!result.ready) {

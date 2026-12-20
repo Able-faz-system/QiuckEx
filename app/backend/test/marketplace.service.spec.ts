@@ -7,11 +7,15 @@ import {
 } from "../src/supabase/supabase.service";
 import { MarketplaceError, MarketplaceErrorCode } from "../src/marketplace/errors";
 import { UsernamesService } from "../src/usernames/usernames.service";
+import { AppConfigService } from "../src/config";
 
 describe("MarketplaceService", () => {
   let service: MarketplaceService;
   let supabaseMock: Partial<SupabaseService>;
   let usernamesMock: Partial<UsernamesService>;
+  const configMock: Partial<AppConfigService> = {
+    marketplaceRestrictedUsernames: [],
+  };
 
   const mockListing: MarketplaceListing = {
     id: "listing-1",
@@ -64,13 +68,16 @@ describe("MarketplaceService", () => {
       getBidsForListingIds: jest.fn().mockResolvedValue(mockBids),
     };
 
-    usernamesMock = {};
+    usernamesMock = {
+      listByPublicKey: jest.fn().mockResolvedValue([{ username: "nova" }]),
+    };
 
     const module: TestingModule = await Test.createTestingModule({
       providers: [
         MarketplaceService,
         { provide: SupabaseService, useValue: supabaseMock as jest.Mocked<SupabaseService> },
         { provide: UsernamesService, useValue: usernamesMock as jest.Mocked<UsernamesService> },
+        { provide: AppConfigService, useValue: configMock },
       ],
     }).compile();
 

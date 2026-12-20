@@ -1,5 +1,6 @@
 import React, { useMemo } from "react";
 import {
+  AccessibilityInfo,
   View,
   Text,
   StyleSheet,
@@ -35,18 +36,21 @@ export default function QuickReceiveScreen() {
   const handleCopyLink = async () => {
     if (!receiveLink) return;
     await Clipboard.setStringAsync(receiveLink);
+    AccessibilityInfo.announceForAccessibility("Payment link copied to clipboard");
     Alert.alert("Copied", "Link copied to clipboard");
   };
 
   const handleCopyAddress = async () => {
     if (!accountIdentifier) return;
     await Clipboard.setStringAsync(accountIdentifier);
+    AccessibilityInfo.announceForAccessibility("Wallet address copied to clipboard");
     Alert.alert("Copied", "Public key copied to clipboard");
   };
 
   const handleShare = async () => {
     if (!receiveLink) return;
 
+    AccessibilityInfo.announceForAccessibility("Opening share sheet for payment link");
     await Share.share({
       message: `Send me payment via QuickEx:\n${receiveLink}`,
     });

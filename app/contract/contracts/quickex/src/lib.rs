@@ -1,6 +1,6 @@
 #![no_std]
 #![allow(clippy::too_many_arguments)]
-use soroban_sdk::{contract, contractimpl, Address, Bytes, BytesN, Env, Symbol, Vec};
+use soroban_sdk::{contract, contractimpl, Address, Bytes, BytesN, Env, String, Symbol, Vec};
 
 mod admin;
 #[cfg(test)]
@@ -46,6 +46,8 @@ mod hook_reentrancy_test;
 #[cfg(test)]
 mod hook_reference_test;
 #[cfg(test)]
+mod invariants_test;
+#[cfg(test)]
 mod metadata_test;
 mod migration;
 #[cfg(test)]
@@ -86,6 +88,9 @@ mod ttl_policy_test;
 pub mod types;
 #[cfg(test)]
 mod upgrade_test;
+mod zk_verifier;
+#[cfg(test)]
+mod zk_verifier_test;
 
 use errors::QuickexError;
 use pause_policy::{EntryPoint, PauseChangeReason};
@@ -230,6 +235,7 @@ impl QuickexContract {
     /// * `salt` - Random salt (0–1024 bytes) for uniqueness
     /// * `timeout_secs` - Seconds from now until the escrow expires (0 = no expiry)
     /// * `arbiter` - Optional arbiter address who can resolve disputes
+    /// * `memo` - Optional memo text (max 1024 bytes), visible to owner and recipient
     ///
     /// # Errors
     /// * `InvalidAmount` - Amount is zero or negative
@@ -244,6 +250,7 @@ impl QuickexContract {
         salt: Bytes,
         timeout_secs: u64,
         arbiter: Option<Address>,
+        memo: Option<String>,
         nonce: u64,
         valid_until: u64,
     ) -> Result<BytesN<32>, QuickexError> {
@@ -279,6 +286,7 @@ impl QuickexContract {
             salt,
             timeout_secs,
             arbiter,
+            memo,
             nonce,
             valid_until,
         )
@@ -505,6 +513,7 @@ impl QuickexContract {
     /// * `commitment` - 32-byte commitment hash (must be unique)
     /// * `timeout_secs` - Seconds from now until the escrow expires (0 = no expiry)
     /// * `arbiter` - Optional arbiter address who can resolve disputes
+    /// * `memo` - Optional memo text (max 1024 bytes), visible to owner and recipient
     ///
     /// # Errors
     /// * `InvalidAmount` - Amount is zero or negative
@@ -518,6 +527,7 @@ impl QuickexContract {
         commitment: BytesN<32>,
         timeout_secs: u64,
         arbiter: Option<Address>,
+        memo: Option<String>,
         nonce: u64,
         valid_until: u64,
     ) -> Result<(), QuickexError> {
@@ -553,17 +563,14 @@ impl QuickexContract {
             commitment,
             timeout_secs,
             arbiter,
+            memo,
             nonce,
             valid_until,
         )
     }
     /// Activate emergency mode (irreversible). Only admin can call. Emits event.
     pub fn activate_emergency_mode(env: Env, caller: Address) -> Result<(), QuickexError> {
-        // Only admin can activate
-        let admin = get_admin(&env).ok_or(QuickexError::Unauthorized)?;
-        if caller != admin {
-            return Err(QuickexError::Unauthorized);
-        }
+        admin::require_admin(&env, &caller)?;
         if storage::is_emergency_mode(&env) {
             return Ok(()); // Already set
         }
@@ -587,6 +594,8 @@ impl QuickexContract {
     /// * `salt` - Random salt (0–1024 bytes) for uniqueness
     /// * `timeout_secs` - Seconds from now until the escrow expires (0 = no expiry)
     /// * `arbiter` - Optional arbiter address who can resolve disputes
+    /// * `memo` - Optional memo text (max 1024 bytes)
+    /// * `milestones` - Array of milestones for tracking partial payment progress
     ///
     /// # Errors
     /// * `InvalidAmount` - initial_payment ≤ 0 or amount_due ≤ 0
@@ -602,6 +611,8 @@ impl QuickexContract {
         salt: Bytes,
         timeout_secs: u64,
         arbiter: Option<Address>,
+        memo: Option<String>,
+        milestones: Vec<types::Milestone>,
         nonce: u64,
         valid_until: u64,
     ) -> Result<BytesN<32>, QuickexError> {
@@ -638,6 +649,8 @@ impl QuickexContract {
             salt,
             timeout_secs,
             arbiter,
+            memo,
+            milestones,
             nonce,
             valid_until,
         )
@@ -826,6 +839,28 @@ impl QuickexContract {
         pause_policy::require_entry_allowed(&env, EntryPoint::CleanupEscrow)?;
         hook::assert_not_reentrant(&env)?;
         escrow::cleanup_escrow(&env, commitment)
+    }
+
+    /// Batch cleanup multiple terminal escrow entries in a single call.
+    ///
+    /// Attempts to clean up each commitment in the vector. Non-terminal escrows are
+    /// skipped and do not cause the entire operation to fail. Returns the count of
+    /// successfully cleaned escrows.
+    ///
+    /// # Gas Cost
+    ///
+    /// Approximately 1,000-2,000 stroops per escrow cleaned, plus 200 stroops overhead.
+    ///
+    /// # Arguments
+    /// * `env` - The contract environment
+    /// * `commitments` - Vector of commitment hashes to clean up
+    ///
+    /// # Returns
+    /// Number of escrows successfully cleaned up.
+    pub fn cleanup_escrow_batch(env: Env, commitments: Vec<BytesN<32>>) -> Result<u32, QuickexError> {
+        admin::require_initialized(&env)?;
+        pause_policy::require_entry_allowed(&env, EntryPoint::CleanupEscrow)?;
+        escrow::cleanup_escrow_batch(&env, commitments)
     }
 
     /// Automatically finalize an expired escrow by refunding to the owner.
@@ -1079,11 +1114,53 @@ impl QuickexContract {
         admin::initialize(&env, admin)
     }
 
+    /// Initialize the contract with multiple admin signers and a signature threshold.
+    pub fn initialize_multisig(
+        env: Env,
+        signers: Vec<Address>,
+        threshold: u32,
+    ) -> Result<(), QuickexError> {
+        admin::initialize_multisig(&env, signers, threshold)
+    }
+
+    /// Approve the next privileged admin action for the caller's signer.
+    pub fn approve_admin_action(env: Env, caller: Address) -> Result<u32, QuickexError> {
+        admin::approve_admin_action(&env, &caller)
+    }
+
+    /// Replace the admin signer set and signature threshold (**Admin only**).
+    pub fn configure_multisig(
+        env: Env,
+        caller: Address,
+        signers: Vec<Address>,
+        threshold: u32,
+    ) -> Result<(), QuickexError> {
+        pause_policy::require_admin_entry_allowed(&env)?;
+        admin::configure_multisig(&env, &caller, signers, threshold)
+    }
+
+    /// Get the configured admin signers.
+    pub fn get_admin_signers(env: Env) -> Vec<Address> {
+        admin::get_admin_signers(&env)
+    }
+
+    /// Get the number of signatures required for the next admin action.
+    pub fn get_admin_threshold(env: Env) -> u32 {
+        admin::get_admin_threshold(&env)
+    }
+
     /// Get the stored contract schema version.
     ///
     /// Returns `0` for legacy deployments created before version tracking existed.
     pub fn get_version(env: Env) -> u32 {
         admin::get_version(&env)
+    }
+
+    /// Get the stored on-chain storage schema version (Issue #450).
+    ///
+    /// Returns `0` for legacy deployments created before schema version tracking existed.
+    pub fn get_schema_version(env: Env) -> u32 {
+        admin::get_schema_version(&env)
     }
 
     /// Return deployment metadata for compatibility validation.
@@ -1114,6 +1191,16 @@ impl QuickexContract {
     pub fn migrate(env: Env, caller: Address) -> Result<u32, QuickexError> {
         pause_policy::require_admin_entry_allowed(&env)?;
         admin::migrate(&env, &caller)
+    }
+
+    /// Transform contract storage from the stored schema version to the current
+    /// [`SCHEMA_VERSION`] (**Admin only**, Issue #450).
+    ///
+    /// Sequential and idempotent: safe to call multiple times without side effects
+    /// once storage has reached [`SCHEMA_VERSION`].
+    pub fn migrate_schema(env: Env, caller: Address) -> Result<u32, QuickexError> {
+        pause_policy::require_admin_entry_allowed(&env)?;
+        admin::migrate_schema(&env, &caller)
     }
 
     /// Pause or unpause the contract (**Admin only**).
@@ -1315,11 +1402,32 @@ impl QuickexContract {
         storage::get_fee_config(&env)
     }
 
+    /// Get the current TTL extension fee model (read-only).
+    pub fn get_ttl_extension_fee_config(env: Env) -> TtlExtensionFeeConfig {
+        storage::get_ttl_extension_fee_config(&env)
+    }
+
+    /// Set the TTL extension fee model (**Admin or Operator only**).
+    pub fn set_ttl_extension_fee_config(
+        env: Env,
+        caller: Address,
+        config: TtlExtensionFeeConfig,
+    ) -> Result<(), QuickexError> {
+        pause_policy::require_admin_entry_allowed(&env)?;
+        hook::assert_not_reentrant(&env)?;
+        admin::set_ttl_extension_fee_config(&env, &caller, config)
+    }
+
     /// Register an external hook contract to receive escrow lifecycle callbacks.
     pub fn register_hook(env: Env, hook_contract: Address) -> Result<(), QuickexError> {
         admin::require_initialized(&env)?;
         pause_policy::require_admin_entry_allowed(&env)?;
         hook::assert_not_reentrant(&env)?;
+        if storage::governance_is_initialized(&env) {
+            return Err(QuickexError::GovernanceRequired);
+        }
+        let caller = admin::get_admin(&env).ok_or(QuickexError::Unauthorized)?;
+        admin::require_admin(&env, &caller)?;
         hook::register_hook(&env, hook_contract)
     }
 
@@ -1328,6 +1436,11 @@ impl QuickexContract {
         admin::require_initialized(&env)?;
         pause_policy::require_admin_entry_allowed(&env)?;
         hook::assert_not_reentrant(&env)?;
+        if storage::governance_is_initialized(&env) {
+            return Err(QuickexError::GovernanceRequired);
+        }
+        let caller = admin::get_admin(&env).ok_or(QuickexError::Unauthorized)?;
+        admin::require_admin(&env, &caller)?;
         hook::unregister_hook(&env, hook_contract)
     }
 
@@ -1519,6 +1632,11 @@ impl QuickexContract {
     }
 
     /// Rotate active fee collector (**Admin only**).
+    ///
+    /// Enforces a 24-hour cooldown between rotations and maintains rotation history.
+    ///
+    /// # Errors
+    /// * `InvalidAmount` – Cooldown period has not elapsed since the last rotation
     pub fn rotate_fee_collector(
         env: Env,
         caller: Address,
@@ -1527,6 +1645,51 @@ impl QuickexContract {
         pause_policy::require_admin_entry_allowed(&env)?;
         hook::assert_not_reentrant(&env)?;
         admin::rotate_fee_collector(&env, &caller, new_collector)
+    }
+
+    /// Get the fee collector rotation history (read-only).
+    ///
+    /// Returns a chronological list of all fee collector rotations, including
+    /// when each rotation occurred, the new collector, and the previous collector.
+    pub fn get_fee_collector_history(env: Env) -> Vec<types::FeeCollectorRotationEntry> {
+        storage::get_fee_collector_rotation_history(&env)
+    }
+
+    /// Get the current pause status of the contract (read-only).
+    ///
+    /// Returns information about global pause, per-feature pauses, and their reason codes.
+    /// Useful for clients to determine which operations are currently available.
+    pub fn get_pause_status(env: Env) -> types::PauseStatus {
+        storage::get_pause_status(&env)
+    }
+
+    /// Rotate the privacy key for an account (**owner only**).
+    ///
+    /// Delegates to [`privacy::rotate_privacy_key`] after enforcing the pause policy
+    /// for [`EntryPoint::RotatePrivacyKey`].
+    ///
+    /// # Arguments
+    /// * `env` - The contract environment
+    /// * `owner` - The account whose privacy key is being rotated (must authorize)
+    /// * `new_key` - The new 32-byte privacy key
+    ///
+    /// # Errors
+    /// * `ContractPaused` - Contract is currently paused
+    pub fn rotate_privacy_key(
+        env: Env,
+        owner: Address,
+        new_key: BytesN<32>,
+    ) -> Result<(), QuickexError> {
+        admin::require_initialized(&env)?;
+        pause_policy::require_entry_allowed(&env, EntryPoint::RotatePrivacyKey)?;
+        privacy::rotate_privacy_key(&env, owner, new_key)
+    }
+
+    /// Get the current privacy key for an account (read-only).
+    ///
+    /// Returns `None` if no key has been set.
+    pub fn get_privacy_key(env: Env, owner: Address) -> Option<BytesN<32>> {
+        privacy::get_privacy_key(&env, owner)
     }
 
     /// Read current active fee collector (rotation-aware).
@@ -1570,16 +1733,14 @@ impl QuickexContract {
     /// Check whether an escrow is currently eligible for `finalize_expired_escrow`,
     /// without submitting a state-changing transaction (read-only).
     ///
-    /// Intended for keepers/dapps to poll before calling `finalize_expired_escrow`,
-    /// and for indexers reconstructing refund availability off-chain.
+    /// Returns a normalized result containing both the boolean eligibility flag and
+    /// a machine-readable reason so backends can decide whether to call the refund
+    /// finalizer without emitting any events or mutating storage.
     ///
     /// # Arguments
     /// * `env` - The contract environment
     /// * `commitment` - 32-byte commitment hash identifying the escrow
-    ///
-    /// # Errors
-    /// * `CommitmentNotFound` - No escrow exists for the commitment
-    pub fn is_refund_eligible(env: Env, commitment: BytesN<32>) -> Result<bool, QuickexError> {
+    pub fn is_refund_eligible(env: Env, commitment: BytesN<32>) -> types::RefundEligibility {
         escrow::is_refund_eligible(&env, commitment)
     }
 
@@ -1633,6 +1794,7 @@ impl QuickexContract {
     /// - If privacy is **disabled**, or `caller` equals the escrow owner,
     ///   all fields are returned in full.
     /// - If `caller` equals the arbiter, the arbiter field is always visible.
+    /// - Access attempts are logged as events for audit trails.
     ///
     /// # Arguments
     /// * `env` - The contract environment
@@ -1653,6 +1815,11 @@ impl QuickexContract {
             || entry.arbiters.iter().any(|arbiter| caller == arbiter);
         let show_sensitive = !privacy_on || is_owner || is_arbiter;
 
+        let was_redacted = privacy_on && !is_owner && !is_arbiter;
+        if was_redacted {
+            events::publish_privacy_access_attempt(&env, caller.clone(), entry.owner.clone(), true);
+        }
+
         if show_sensitive {
             Some(PrivacyAwareEscrowView {
                 token: entry.token,
@@ -1663,6 +1830,7 @@ impl QuickexContract {
                 created_at: entry.created_at,
                 expires_at: entry.expires_at,
                 arbiter: entry.arbiter,
+                memo: entry.memo,
             })
         } else {
             Some(PrivacyAwareEscrowView {
@@ -1674,6 +1842,7 @@ impl QuickexContract {
                 created_at: entry.created_at,
                 expires_at: entry.expires_at,
                 arbiter: None,
+                memo: None,
             })
         }
     }
@@ -1770,9 +1939,11 @@ impl QuickexContract {
 
     /// Upgrade the contract to a new WASM implementation (**Admin only**).
     ///
-    /// Caller must have the [`Role::Admin`] role and authorize.
-    /// The new WASM must be pre-uploaded to the network.
-    /// Emits an upgrade event for audit.
+    /// Caller must have the [`Role::Admin`] role and authorize before governance bootstrap.
+    /// After governance bootstrap, upgrades must use an approved timelocked proposal.
+    /// Reads the on-chain `schema_version` and validates sequential compatibility
+    /// (`new_version == old_version + 1`) against the incoming binary's expected
+    /// [`SCHEMA_VERSION`] (or staged target version).
     ///
     /// # Arguments
     /// * `env` - The contract environment
@@ -1781,25 +1952,18 @@ impl QuickexContract {
     ///
     /// # Errors
     /// * `Unauthorized` - Caller is not the admin, or admin not set
+    /// * `InvalidContractVersion` - Schema version gap != 1 (`new_version != old_version + 1`)
     ///
     /// # Security
-    /// Updates the contract's executable code. Call [`migrate`](QuickexContract::migrate)
-    /// afterwards if the new release requires storage migration.
+    /// Updates the contract's executable code. Call [`migrate_schema`](QuickexContract::migrate_schema)
+    /// (or [`migrate`](QuickexContract::migrate)) afterwards to transform storage to the new schema.
     pub fn upgrade(
         env: Env,
         caller: Address,
         new_wasm_hash: BytesN<32>,
     ) -> Result<(), QuickexError> {
         pause_policy::require_admin_entry_allowed(&env)?;
-        admin::require_admin(&env, &caller)?;
-
-        storage::set_wasm_hash(&env, &new_wasm_hash);
-        env.deployer()
-            .update_current_contract_wasm(new_wasm_hash.clone());
-
-        events::publish_contract_upgraded(&env, new_wasm_hash, &caller);
-
-        Ok(())
+        admin::upgrade(&env, &caller, new_wasm_hash)
     }
 
     /// Set the upgrade window: when upgrades are permitted (**Admin only**).
@@ -1873,7 +2037,6 @@ impl QuickexContract {
         caller: Address,
         new_version: u32,
     ) -> Result<u32, QuickexError> {
-        pause_policy::require_admin_entry_allowed(&env)?;
         admin::complete_upgrade(&env, &caller, new_version)
     }
 

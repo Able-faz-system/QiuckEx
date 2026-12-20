@@ -10,10 +10,14 @@ on:
     paths:
       - "app/backend/**"
 
+# No workflow-wide token scopes: every job declares its exact needs below.
+permissions: {}
+
 jobs:
   build-and-test:
     name: Build and Test
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     defaults:
       run:
         working-directory: app/backend
@@ -35,17 +39,28 @@ jobs:
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: "20"
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
 
       - name: Install pnpm
         uses: pnpm/action-setup@v4
         with:
+          version: 10.33.0
           run_install: false
+
+      # Cache trust boundary (#565): dependency caches are only enabled for
+      # trusted refs (pushes to main/develop). Pull requests — including those
+      # from forks — never read or write the shared cache, so an untrusted run
+      # cannot poison caches used by release or protected-branch builds.
+      # Keys are scoped to OS + package manager + the workspace lockfile plus
+      # this package's manifest, so a change to either invalidates the cache.
+      - name: Setup Node.js
+        uses: actions/setup-node@39370e3970a6d050c480ffad4ff0ed4d3fdee5af # v4.1.0
+        with:
+          node-version: "20"
+          cache: ${{ github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop') && 'pnpm' || '' }}
+          cache-dependency-path: |
+            pnpm-lock.yaml
+            app/backend/package.json
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
@@ -93,6 +108,9 @@ jobs:
       #     SUPABASE_URL: https://test.supabase.co
       #     SUPABASE_ANON_KEY: test-key
 
+      # Coverage thresholds are enforced by jest.unit.config.ts
+      # (statements: 80, branches: 70, functions: 80, lines: 80).
+      # This step fails the job when coverage drops below those thresholds.
       - name: Run Unit Tests with Coverage
         run: pnpm run test:unit:coverage
         env:

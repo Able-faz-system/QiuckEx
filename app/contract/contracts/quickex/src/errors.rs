@@ -70,6 +70,8 @@ pub enum QuickexError {
     ArbiterAlreadyVoted = 320,
     /// Insufficient arbiter votes to reach the threshold for resolution.
     InsufficientVotes = 321,
+    /// This signer has already approved the current admin action round.
+    AdminActionAlreadyApproved = 327,
     /// Hook contract is not allowed.
     HookNotAllowed = 322,
     /// Escrow entry was not found in live storage; it may have been archived by
@@ -91,6 +93,19 @@ pub enum QuickexError {
     StealthAddressAlreadyUsed = 401,
     /// No stealth escrow found for the given stealth address.
     StealthEscrowNotFound = 402,
+    // Key rotation lifecycle errors (400-499)
+    /// A key rotation has been announced and is pending activation.
+    KeyRotationAnnounced = 403,
+    /// The grace period for the previous key is still active.
+    KeyRotationGraceActive = 404,
+    /// The announced key rotation has been revoked.
+    KeyRotationRevoked = 405,
+    /// The rotation proof or nonce has already been consumed; replay detected.
+    KeyRotationReplay = 406,
+    /// No key rotation found for the given identifier.
+    KeyRotationNotFound = 407,
+    /// The key rotation window has expired.
+    KeyRotationExpired = 408,
     // Oracle errors (600-699)
     /// Oracle price data exceeds the configured staleness threshold and was rejected.
     OracleStalePrice = 600,
@@ -116,4 +131,181 @@ pub enum QuickexError {
     SignatureExpired = 501,
     /// Maximum number of registered oracle sources reached.
     OracleSourceLimitExceeded = 606,
+}
+
+#[cfg(test)]
+mod compatibility_tests {
+    use super::QuickexError;
+
+    #[test]
+    fn existing_error_codes_remain_stable() {
+        let existing_codes = [
+            (QuickexError::InvalidAmount, 100),
+            (QuickexError::InvalidSalt, 101),
+            (QuickexError::InvalidPrivacyLevel, 102),
+            (QuickexError::Overflow, 103),
+            (QuickexError::InvalidContractAddress, 104),
+            (QuickexError::InvalidAsset, 105),
+            (QuickexError::Unauthorized, 200),
+            (QuickexError::AlreadyInitialized, 201),
+            (QuickexError::InsufficientRole, 202),
+            (QuickexError::ContractPaused, 300),
+            (QuickexError::PrivacyAlreadySet, 301),
+            (QuickexError::CommitmentNotFound, 302),
+            (QuickexError::CommitmentAlreadyExists, 303),
+            (QuickexError::AlreadySpent, 304),
+            (QuickexError::InvalidCommitment, 305),
+            (QuickexError::CommitmentMismatch, 306),
+            (QuickexError::EscrowExpired, 307),
+            (QuickexError::EscrowNotExpired, 308),
+            (QuickexError::InvalidOwner, 309),
+            (QuickexError::NoArbiter, 310),
+            (QuickexError::InvalidDisputeState, 311),
+            (QuickexError::NotArbiter, 312),
+            (QuickexError::OperationPaused, 313),
+            (QuickexError::InvalidContractVersion, 314),
+            (QuickexError::Overpayment, 315),
+            (QuickexError::ReentrancyDetected, 316),
+            (QuickexError::HookAlreadyRegistered, 317),
+            (QuickexError::HookNotRegistered, 318),
+            (QuickexError::NotAnArbiter, 319),
+            (QuickexError::ArbiterAlreadyVoted, 320),
+            (QuickexError::InsufficientVotes, 321),
+            (QuickexError::HookNotAllowed, 322),
+            (QuickexError::StealthAddressMismatch, 400),
+            (QuickexError::StealthAddressAlreadyUsed, 401),
+            (QuickexError::StealthEscrowNotFound, 402),
+            (QuickexError::KeyRotationAnnounced, 403),
+            (QuickexError::KeyRotationGraceActive, 404),
+            (QuickexError::KeyRotationRevoked, 405),
+            (QuickexError::KeyRotationReplay, 406),
+            (QuickexError::KeyRotationNotFound, 407),
+            (QuickexError::KeyRotationExpired, 408),
+            (QuickexError::NonceAlreadyUsed, 500),
+            (QuickexError::SignatureExpired, 501),
+            (QuickexError::OracleStalePrice, 600),
+            (QuickexError::OraclePriceUnavailable, 601),
+            (QuickexError::OraclePriceInvalid, 602),
+            (QuickexError::InternalError, 900),
+            (QuickexError::InvalidTimeout, 901),
+        ];
+
+        for (error, expected_code) in existing_codes {
+            assert_eq!(error as u32, expected_code);
+        }
+    }
+
+    #[test]
+    fn new_governance_errors_use_additive_codes() {
+        let new_codes = [
+            (QuickexError::NotGovernanceSigner, 203),
+            (QuickexError::InvalidGovernanceConfig, 204),
+            (QuickexError::GovernanceAlreadyInitialized, 205),
+            (QuickexError::GovernanceRequired, 206),
+            (QuickexError::InvalidUpgradeWindow, 323),
+            (QuickexError::UpgradeAlreadyInProgress, 324),
+            (QuickexError::UpgradeNotInProgress, 325),
+            (QuickexError::TimelockNotElapsed, 326),
+            (QuickexError::ProposalNotFound, 327),
+            (QuickexError::ProposalAlreadyApproved, 328),
+            (QuickexError::ProposalAlreadyExecuted, 329),
+            (QuickexError::ProposalCanceled, 330),
+            (QuickexError::InsufficientApprovals, 331),
+            (QuickexError::InvalidProposal, 332),
+        ];
+
+        for (index, (error, expected_code)) in new_codes.iter().enumerate() {
+            assert_eq!(*error as u32, *expected_code);
+            for (other, _) in new_codes.iter().skip(index + 1) {
+                assert_ne!(error, other);
+            }
+        }
+    }
+
+    #[test]
+    fn validation_errors_use_additive_codes() {
+        let new_codes = [
+            (QuickexError::Overflow, 103),
+            (QuickexError::InvalidContractAddress, 104),
+            (QuickexError::InvalidAsset, 105),
+        ];
+
+        for (index, (error, expected_code)) in new_codes.iter().enumerate() {
+            assert_eq!(*error as u32, *expected_code);
+            for (other, _) in new_codes.iter().skip(index + 1) {
+                assert_ne!(error, other);
+            }
+        }
+    }
+
+    #[test]
+    fn all_error_codes_are_unique() {
+        let all_codes = [
+            (QuickexError::InvalidAmount, 100),
+            (QuickexError::InvalidSalt, 101),
+            (QuickexError::InvalidPrivacyLevel, 102),
+            (QuickexError::Overflow, 103),
+            (QuickexError::InvalidContractAddress, 104),
+            (QuickexError::InvalidAsset, 105),
+            (QuickexError::Unauthorized, 200),
+            (QuickexError::AlreadyInitialized, 201),
+            (QuickexError::InsufficientRole, 202),
+            (QuickexError::NotGovernanceSigner, 203),
+            (QuickexError::InvalidGovernanceConfig, 204),
+            (QuickexError::GovernanceAlreadyInitialized, 205),
+            (QuickexError::GovernanceRequired, 206),
+            (QuickexError::ContractPaused, 300),
+            (QuickexError::PrivacyAlreadySet, 301),
+            (QuickexError::CommitmentNotFound, 302),
+            (QuickexError::CommitmentAlreadyExists, 303),
+            (QuickexError::AlreadySpent, 304),
+            (QuickexError::InvalidCommitment, 305),
+            (QuickexError::CommitmentMismatch, 306),
+            (QuickexError::EscrowExpired, 307),
+            (QuickexError::EscrowNotExpired, 308),
+            (QuickexError::InvalidOwner, 309),
+            (QuickexError::NoArbiter, 310),
+            (QuickexError::InvalidDisputeState, 311),
+            (QuickexError::NotArbiter, 312),
+            (QuickexError::OperationPaused, 313),
+            (QuickexError::InvalidContractVersion, 314),
+            (QuickexError::Overpayment, 315),
+            (QuickexError::ReentrancyDetected, 316),
+            (QuickexError::HookAlreadyRegistered, 317),
+            (QuickexError::HookNotRegistered, 318),
+            (QuickexError::NotAnArbiter, 319),
+            (QuickexError::ArbiterAlreadyVoted, 320),
+            (QuickexError::InsufficientVotes, 321),
+            (QuickexError::HookNotAllowed, 322),
+            (QuickexError::MaxExtensionsReached, 323),
+            (QuickexError::ExtensionExceedsMaxLifetime, 324),
+            (QuickexError::InvalidEvidenceHash, 325),
+            (QuickexError::EvidenceSizeExceeded, 326),
+            (QuickexError::AdminActionAlreadyApproved, 327),
+            (QuickexError::StealthAddressMismatch, 400),
+            (QuickexError::StealthAddressAlreadyUsed, 401),
+            (QuickexError::StealthEscrowNotFound, 402),
+            (QuickexError::KeyRotationAnnounced, 403),
+            (QuickexError::KeyRotationGraceActive, 404),
+            (QuickexError::KeyRotationRevoked, 405),
+            (QuickexError::KeyRotationReplay, 406),
+            (QuickexError::KeyRotationNotFound, 407),
+            (QuickexError::KeyRotationExpired, 408),
+            (QuickexError::NonceAlreadyUsed, 500),
+            (QuickexError::SignatureExpired, 501),
+            (QuickexError::OracleStalePrice, 600),
+            (QuickexError::OraclePriceUnavailable, 601),
+            (QuickexError::OraclePriceInvalid, 602),
+            (QuickexError::InternalError, 900),
+            (QuickexError::InvalidTimeout, 901),
+        ];
+
+        for (index, (error, expected_code)) in all_codes.iter().enumerate() {
+            assert_eq!(*error as u32, *expected_code);
+            for (other, other_code) in all_codes.iter().skip(index + 1) {
+                assert_ne!(error, other);
+                assert_ne!(expected_code, other_code);
+            }
+        }
+    }
 }

@@ -6,6 +6,7 @@ import { RateLimitTier } from '../auth/decorators/rate-limit-group.decorator';
 import { ApiKeyGuard } from '../auth/guards/api-key.guard';
 import { RequireScopes } from '../auth/decorators/require-scopes.decorator';
 
+@ApiTags('audit')
 @Controller('admin/audit')
 export class AuditController {
   constructor(private readonly auditService: AuditService) {}

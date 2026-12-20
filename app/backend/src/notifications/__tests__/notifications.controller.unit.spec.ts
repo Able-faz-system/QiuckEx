@@ -51,9 +51,17 @@ describe("NotificationsController", () => {
         },
       ];
 
-      mockRepo.findByUser.mockResolvedValue(notifications);
+      mockRepo.findByUser.mockResolvedValue({
+        data: notifications,
+        count: 21,
+        error: null,
+      });
 
-      const result = await controller.getInApp(req, 1, 20);
+      const result = await controller.getInApp(req, {
+        publicKey: "GTEST123",
+        page: 1,
+        limit: 20,
+      });
 
       expect(mockRepo.findByUser).toHaveBeenCalledWith("GTEST123", 1, 20);
       expect(result).toEqual(notifications);

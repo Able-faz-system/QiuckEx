@@ -50,6 +50,53 @@ cargo test -- --nocapture
 cargo tarpaulin --ignore-tests
 ```
 
+## Fuzz Testing
+
+The escrow input validation surface (amount parsing, memo/TTL handling, and ZK
+proof verification) is covered by a property-based fuzz suite built on
+[`cargo-fuzz`](https://github.com/rust-fuzz/cargo-fuzz). Malformed input to the
+proof verifier is especially dangerous, so these targets are run in CI.
+
+### Setup
+
+```bash
+# Install the fuzz runner (one-time)
+cargo install cargo-fuzz
+
+# Fuzz targets live under app/contract/fuzz
+cd app/contract
+```
+
+### Running locally
+
+```bash
+# Fuzz escrow creation inputs (amount, memo, TTL)
+cargo fuzz run fuzz_escrow_create
+
+# Fuzz the ZK proof verifier byte array
+cargo fuzz run fuzz_proof_verify
+
+# Bound a run to 60 seconds (matches CI)
+cargo fuzz run fuzz_escrow_create -- -max_total_time=60
+cargo fuzz run fuzz_proof_verify -- -max_total_time=60
+```
+
+Seed inputs live in `fuzz/corpus/<target>/` and include boundary cases such as
+zero amount, `u64::MAX` amount, empty proof, and truncated proof bytes. Add new
+edge cases there so they are picked up automatically on the next run.
+
+### Reproducing a crash
+
+When a target finds a crash, the offending input is written to
+`fuzz/artifacts/<target>/`. Re-run it directly:
+
+```bash
+cargo fuzz run fuzz_proof_verify fuzz/artifacts/fuzz_proof_verify/crash-<hash>
+```
+
+Fix the underlying validation bug before closing the issue, then re-run the
+target to confirm the crash no longer reproduces.
+
 ## Quality Checks
 
 ```bash
@@ -104,12 +151,17 @@ soroban contract invoke \
 
 ### Mainnet Deployment
 
+Mainnet deployments must use the reviewed gate-enabled deploy script. See [the mainnet deployment gate](documentation/mainnet-deployment-gate.md) for required evidence and trusted reviewer keys.
+
 ```bash
-# Deploy to mainnet (use with caution!)
-soroban contract deploy \
-  --wasm target/wasm32-unknown-unknown/release/quickex.wasm \
-  --source main \
-  --network mainnet
+./scripts/deploy.sh \
+  --network mainnet \
+  --source quickex-mainnet \
+  --admin "$QUICKEX_MAINNET_ADMIN" \
+  --wasm target/wasm32v1-none/release/quickex.wasm \
+  --mainnet-gate /secure/release/mainnet-gate.json \
+  --testnet-manifest /secure/release/testnet-deployment-manifest.json \
+  --audit-report /secure/release/security-audit.pdf
 ```
 
 ## Contract Spec Export
@@ -141,7 +193,8 @@ required fields.
 ### 1. Deployment & initialisation
 
 1. Deploy the contract WASM.
-2. Call `initialize(admin)` once to set the admin (required for pause, upgrade, admin transfer).
+2. Call `initialize(admin)` once to set the bootstrap admin.
+3. For production, call `initialize_governance(caller, signers, threshold, timelock_secs)` to activate M-of-N governance before configuring funds or production parameters. Once enabled, privileged changes and upgrades require proposals; direct legacy admin calls are rejected.
 
 ### 2. Deposit → Withdraw (escrow)
 
@@ -166,6 +219,8 @@ Privacy state is a single canonical boolean per account (Issue #862 / SC-W8-01),
 - `upgrade(caller, new_wasm_hash)` – upgrade contract (caller must authorize).
 - `migrate(caller)` – run post-upgrade storage migration steps for the current release.
 - `get_version()` – inspect the stored schema version (`0` means a legacy deployment with no version key yet).
+
+See [governance and compatibility guarantees](docs/GOVERNANCE_AND_COMPATIBILITY.md) for stable error codes, signer rotation, upgrade cancellation, and CI resource budgets.
 
 ### 5. Read-only queries
 
@@ -223,6 +278,13 @@ Helper functions:
 
 - `create_amount_commitment(owner: Address, amount: i128, salt: Bytes) -> Bytes` - Create a deterministic commitment hash
 - `verify_amount_commitment(commitment: Bytes, owner: Address, amount: i128, salt: Bytes) -> bool` - Verify a commitment against claimed values
+
+### X-Ray Proof Verification (testnet stub, issue #456)
+
+- `verify_proof(commitment: BytesN<32>, proof: Bytes) -> bool` - Verify a versioned X-Ray proof. Version `0x01` is a SHA-256 hash-commitment opening (**not ZK**); Groth16 is reserved as `0x02`.
+- `create_xray_commitment(amount: i128, blinding: BytesN<32>) -> BytesN<32>` - Reference commitment helper for client conformance.
+
+See [docs/ZK-PROOF-SPEC.md](docs/ZK-PROOF-SPEC.md) for the byte-level format and test vector.
 
 ## Amount Commitments API
 

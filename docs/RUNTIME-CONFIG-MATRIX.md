@@ -21,6 +21,20 @@ How every client resolves API URLs, Stellar network settings, contract IDs, and 
 | **Build tag** | N/A | `NEXT_PUBLIC_VERCEL_GIT_COMMIT_REF` | `extra.buildTag` |
 | **Contract registry version** | N/A (serves) | `NEXT_PUBLIC_CONTRACT_REGISTRY_VERSION` | from registry endpoint |
 
+### Governance config (issues #306, #307)
+
+| Field | Backend | Frontend (Web) | Mobile |
+|---|---|---|---|
+| **Asset listing policy** | flags `assets.listing_policy`, `assets.listing_decisions` (env: development/test only) | reads `GET /stellar/verified-assets` + `GET /asset-listing/policy` | same as web |
+| **Privacy retention** | flags `privacy.deletion_requests`, `privacy.retention_sweep` (env: development/test only) | reads `GET /privacy/retention-policy` | same as web |
+| **Subject hash salt** | `PRIVACY_SUBJECT_HASH_SALT` (**required** in production; dev default otherwise) | N/A | N/A |
+| **Sweep batch size** | `PRIVACY_SWEEP_BATCH_SIZE` (default 500) | N/A | N/A |
+| **Hold overrides** | `PRIVACY_HOLD_OVERRIDES_JSON` (operator-set holds; only adds restrictions) | N/A | N/A |
+| **Intake kill switch** | `PRIVACY_DELETION_REQUESTS_ENABLED` (env guard) | N/A | N/A |
+
+Defaults are declared in `app/backend/.env.example`; the machine-readable source of truth for windows, holds and
+SLA is [policies/data/retention-schedule.json](policies/data/retention-schedule.json).
+
 ---
 
 ## 2. Source of Truth per Client
@@ -83,7 +97,7 @@ Build-time:
      │
      ├── apiUrl(env):  "https://api.quickex.to"        (production)
      │                  "https://staging-api.quickex.to"  (staging)
-     │                  EXPO_PUBLIC_API_URL ?? "http://localhost:3000"  (dev)
+    │                  EXPO_PUBLIC_API_URL ?? "http://localhost:4000"  (dev)
      │
      ├── stellarNetwork: "mainnet" (production) / "testnet" (else)
      ├── bundleIdentifier / androidPackage per env
@@ -92,12 +106,12 @@ Build-time:
 Runtime:
   src/config/environment.ts ─── hardcoded ENVIRONMENTS map (✗)
   src/config/build.ts ─── reads from Constants.expoConfig.extra with fallback:
-      ├── API_URL: extra.apiUrl ?? EXPO_PUBLIC_API_URL ?? "http://localhost:3000"
+      ├── API_URL: extra.apiUrl ?? EXPO_PUBLIC_API_URL ?? "http://localhost:4000"
       ├── STELLAR_NETWORK: extra.stellarNetwork ?? "mainnet"
       └── APP_ENVIRONMENT: extra.environment ?? "production"
 
   Services (transactions.ts, link-metadata.ts, in-app-notifications.ts):
-      Constants.expoConfig.extra.apiUrl ?? EXPO_PUBLIC_API_URL ?? "http://localhost:3000"
+      Constants.expoConfig.extra.apiUrl ?? EXPO_PUBLIC_API_URL ?? "http://localhost:4000"
 
   EnvironmentContext ─── loads persisted environment ID → ENVIRONMENTS map
   SessionContext ─── fetchSessionBootstrap(current.apiUrl)
@@ -111,7 +125,7 @@ Runtime:
 
 | Environment | Backend | Frontend | Mobile |
 |---|---|---|---|
-| **Local dev** | `http://localhost:4000` | `http://localhost:4000` | `http://localhost:3000` **✗** |
+| **Local dev** | `http://localhost:4000` | `http://localhost:4000` | `http://localhost:4000` |
 | **Preview (PR branch)** | `https://preview-api.quickex.to` | `https://preview-api.quickex.to` | `https://preview-api.quickex.to` |
 | **Staging** | `https://staging-api.quickex.to` | `https://staging-api.quickex.to` | `https://staging-api.quickex.to` |
 | **Shared testnet** | `https://testnet-api.quickex.to` | `https://testnet-api.quickex.to` | `https://testnet-api.quickex.to` |
@@ -168,7 +182,7 @@ Runtime:
 | 6 | **Backend fallback defaults use `quickex.io`** (wrong TLD) | `env.schema.ts:144,148` | Unknown branches resolve to non-existent endpoints | Change to `quickex.to` |
 | 7 | **Rate limit config hardcodes testnet-specific limits** | `rate-limit.config.ts:53-57` | Environment logic is imperative (reads `process.env.NETWORK` at import time) | Make limits fully env-var-driven |
 | 8 | **Three TLDs in active use (`.to`, `.com`, `.io`)** | Multiple files | Confusion, config drift, silent failover to wrong domains | Consolidate to `.to` everywhere |
-| 9 | **Mobile `app.config.ts` dev fallback uses `localhost:3000`** | `app.config.ts:50` | Same port drift as #1 — local mobile never reaches backend out of the box | Change to `http://localhost:4000` |
+| 9 | **Mobile `app.config.ts` dev fallback uses `localhost:4000`** | `app.config.ts` | Fixed: local mobile reaches the backend out of the box | Keep the fallback on `http://localhost:4000` |
 | 10 | **Mobile `defaultEnvironment` in CI is `'production'`** | `app.config.ts:3` | CI test builds default to production API (mainnet) unless `APP_ENV` is explicitly set | Default to `'testnet'` or make configurable |
 
 ### 🟢 Informational — Monitor
@@ -206,7 +220,7 @@ Runtime:
 
 | Profile | EAS profile | `APP_ENV` | `STELLAR_NETWORK` | API URL |
 |---|---|---|---|---|
-| Dev | `eas build --profile dev` | `dev` | `testnet` | `EXPO_PUBLIC_API_URL ?? http://localhost:3000` |
+| Dev | `eas build --profile dev` | `dev` | `testnet` | `EXPO_PUBLIC_API_URL ?? http://localhost:4000` |
 | Staging | `eas build --profile staging` | `staging` | `testnet` | `https://staging-api.quickex.to` |
 | Production | `eas build --profile production` | `production` | `mainnet` | `https://api.quickex.to` |
 
@@ -246,3 +260,32 @@ AsyncStorage.getItem('@selected_environment')
 | P1 | Move rate-limit testnet overrides to env vars | #7 |
 | P2 | Consolidate all URLs to `quickex.to` TLD | #8 |
 | P2 | Implement backend `GET /session/bootstrap` and `POST /feedback` | #14 |
+
+---
+
+## 8. Database Migration Configuration & Rollback Procedure
+
+Database migrations (`app/backend/supabase/migrations/`) are validated in CI via the `migration-smoke-test` job in `.github/workflows/ci.yml` and gate production deployments in `.github/workflows/cd.yml`.
+
+| Variable / Script | Purpose | Default / Behavior |
+|---|---|---|
+| `DATABASE_URL` / `SUPABASE_DB_URL` | PostgreSQL connection string used by `app/backend/run-migration-supabase.js` and `scripts/rollback-migration.sh` | Local default: `postgresql://postgres:postgres@127.0.0.1:54322/postgres` |
+| `MIGRATION_TEST_SCHEMA` | Target PostgreSQL schema for fresh-schema CI smoke tests | `public` (`migration_smoke_test` in CI smoke-test mode) |
+| `CONFIRM_ROLLBACK` | Required confirmation guard (`1`) when running `scripts/rollback-migration.sh` in production/mainnet without `--yes` | `0` (blocks unconfirmed production rollbacks) |
+| `node app/backend/run-migration-supabase.js --smoke-test` | Spins up a fresh test schema, applies all migrations in sequential order, and asserts the final schema state | Executed on PRs in `ci.yml` and before `release` in `cd.yml` |
+| `./scripts/rollback-migration.sh` | Reverts the most recent applied migration using `app/backend/supabase/migrations/rollback/` | Supports `--dry-run`, `--steps <n>`, `--target <version>`, `--yes` |
+
+### Quick Rollback Commands
+
+```bash
+# 1. Preview the most recent migration rollback without modifying the database
+./scripts/rollback-migration.sh --dry-run
+
+# 2. Revert the most recent migration (local / staging)
+./scripts/rollback-migration.sh
+
+# 3. Revert the most recent migration in production (requires explicit --yes or CONFIRM_ROLLBACK=1)
+ENVIRONMENT_NAME=production DATABASE_URL="$PRODUCTION_DATABASE_URL" ./scripts/rollback-migration.sh --yes
+```
+
+For full operational details, multi-step rollbacks, and post-rollback verification steps, see [MIGRATION-RUNBOOK.md](./MIGRATION-RUNBOOK.md).

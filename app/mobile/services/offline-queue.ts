@@ -1,5 +1,4 @@
 import AsyncStorage from "@react-native-async-storage/async-storage";
-import NetInfo from "@react-native-community/netinfo";
 
 // ---------------------------------------------------------------------------
 // Types
@@ -63,6 +62,7 @@ export interface QueuedAction {
 // ---------------------------------------------------------------------------
 
 const OFFLINE_QUEUE_KEY = "quickex.offline-queue.v1";
+const DEFAULT_MAX_ATTEMPTS = 5;
 
 /**
  * HTTP status codes that indicate the server definitively rejected the action
@@ -129,7 +129,7 @@ export async function saveOfflineQueue(queue: QueuedAction[]): Promise<void> {
  * An `idempotencyKey` is generated deterministically from the action id so
  * that replays send the same key and the backend can deduplicate them.
  */
-export async function enqueueAction(
+export async function enqueueAction<T = any>(
   type: string,
   payload: unknown,
 ): Promise<QueuedAction> {
@@ -142,6 +142,7 @@ export async function enqueueAction(
     timestamp: Date.now(),
     status: "pending",
     attempts: 0,
+    maxAttempts: options?.maxAttempts ?? DEFAULT_MAX_ATTEMPTS,
     failureReason: null,
     conflictPolicy: getConflictPolicy(type),
     // Stable key: derived from the action id so every replay of the same
@@ -151,8 +152,18 @@ export async function enqueueAction(
     outcome: null,
     outcomeMessage: null,
   };
+
   queue.push(newAction);
   await saveOfflineQueue(queue);
+
+  recordQueueTelemetry({
+    event: "enqueue",
+    actionId: newAction.id,
+    type: newAction.type,
+    idempotencyKey: newAction.idempotencyKey,
+    dependsOn: newAction.dependsOn,
+  });
+
   return newAction;
 }
 
@@ -503,7 +514,10 @@ export async function discardQueuedAction(
  * Actions in `conflict` status are intentionally skipped — they are awaiting
  * user input and must not be auto-retried.
  */
-export async function processOfflineQueue(): Promise<void> {
+export async function cancelQueuedAction(
+  id: string,
+  cascade = true,
+): Promise<void> {
   const queue = await getOfflineQueue();
   const actionable = queue.filter(
     (item) => item.status === "pending" || item.status === "failed",

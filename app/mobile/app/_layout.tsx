@@ -4,6 +4,7 @@ import {
 } from "@react-navigation/native";
 import * as Linking from "expo-linking";
 import * as Notifications from "expo-notifications";
+import * as SystemUI from "expo-system-ui";
 import { Stack, useRouter } from "expo-router";
 import { StatusBar } from "expo-status-bar";
 import { useCallback, useEffect, useMemo, useState } from "react";
@@ -126,6 +127,11 @@ export default function RootLayout() {
 function ThemeBridge() {
   const { theme, isDark } = useTheme();
 
+  useEffect(() => {
+    if (Platform.OS === "web") return;
+    void SystemUI.setBackgroundColorAsync(theme.background).catch(() => {});
+  }, [theme.background]);
+
   const navTheme: NavigationTheme = useMemo(
     () => ({
       dark: isDark,
@@ -184,7 +190,16 @@ function AppShell() {
   const [pendingDeepLink, setPendingDeepLink] = useState<DeepLinkRoute | null>(null);
   const [pendingLinkError, setPendingLinkError] = useState<{ message: string; url: string } | null>(null);
 
-  const canRouteDeepLink = !onboardingLoading && hasCompletedOnboarding;
+  // A deep link that resolves to a payment route should bypass onboarding so
+  // recipients arriving from a shared payment link land directly on the flow.
+  const isPaymentDeepLink = (route: DeepLinkRoute | null): boolean => {
+    if (!route) return false;
+    const pathname = route.pathname ?? '';
+    return pathname.startsWith('/pay') || pathname.startsWith('/claim');
+  };
+
+  const canRouteDeepLink =
+    !onboardingLoading && (hasCompletedOnboarding || isPaymentDeepLink(pendingDeepLink));
 
   useEffect(() => {
     if (!canRouteDeepLink) return;
@@ -213,7 +228,7 @@ function AppShell() {
 
   const enqueueRoute = useCallback(
     (route: DeepLinkRoute) => {
-      if (canRouteDeepLink) {
+      if (canRouteDeepLink || isPaymentDeepLink(route)) {
         router.push({ pathname: route.pathname, params: route.params });
         return;
       }
@@ -291,8 +306,9 @@ function AppShell() {
       </ForceUpgradeGate>
       {isReady && settings.biometricLockEnabled ? (
         <AppLockOverlay
-          visible={isAppLocked}
+          settings={settings}
           onUnlock={unlockApp}
+          getSessionExplanation={getSessionExplanation}
         />
       ) : null}
     </>

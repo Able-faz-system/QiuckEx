@@ -8,6 +8,15 @@ import { PrivacyDebugGuard } from "./privacy-debug.guard";
 import { PrivacyRetentionScheduler } from "./privacy-retention.scheduler";
 import { PrivacyRetentionService } from "./privacy-retention.service";
 import { PrivacyService } from "./privacy.service";
+import { DeletionRequestService, InMemoryDeletionRequestRepository, SupabaseDeletionRequestRepository, DELETION_REQUEST_REPOSITORY } from "./deletion-requests/deletion-request.service";
+import { RetentionService, RETENTION_DRIVER, InMemoryRetentionDriver } from "./retention/retention.service";
+import { ApiKeysModule } from "../api-keys/api-keys.module";
+import { ApiKeyGuard } from "../auth/guards/api-key.guard";
+import { AuditModule } from "../audit/audit.module";
+import { FeatureFlagsModule } from "../feature-flags/feature-flags.module";
+import { MetricsModule } from "../metrics/metrics.module";
+import { SupabaseModule } from "../supabase/supabase.module";
+import { UsernamesModule } from "../usernames/usernames.module";
 
 @Module({
   imports: [AuditModule, AuthModule, SupabaseModule],

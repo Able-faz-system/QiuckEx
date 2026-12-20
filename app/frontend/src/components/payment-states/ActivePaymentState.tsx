@@ -2,6 +2,12 @@
 
 import { useState, useCallback, useMemo } from "react";
 import { SigningSummary } from "@/components/SigningSummary";
+import { SimulationCostDisclosure } from "@/components/payment-states/SimulationCostDisclosure";
+import {
+  getSimulationIdentity,
+  isFeeReserveReviewStale,
+  type PaymentSimulation,
+} from "@/lib/payment/simulationDisclosure";
 import {
   formatAssetAmount,
   formatDate,
@@ -48,6 +54,8 @@ interface ActivePaymentStateProps {
   status: PaymentLinkStatus;
   onPaymentInitiated: () => void;
   onPaymentCompleted: (txHash: string) => void;
+  /** Optional simulation payload; only API-provided values are disclosed. */
+  simulation?: PaymentSimulation | null;
 }
 
 type TransactionStep = "idle" | "compose" | "sign" | "submit" | "completed";
@@ -102,6 +110,7 @@ export function ActivePaymentState({
   status,
   onPaymentInitiated,
   onPaymentCompleted,
+  simulation,
 }: ActivePaymentStateProps) {
   const {
     wallet,
@@ -117,6 +126,7 @@ export function ActivePaymentState({
   );
   const [copyStatus, setCopyStatus] = useState<string | null>(null);
   const [showPreview, setShowPreview] = useState(false);
+  const [reviewedSimulationIdentity, setReviewedSimulationIdentity] = useState<string | null>(null);
 
   const [txStep, setTxStep] = useState<TransactionStep>("idle");
   const [composeStatus, setComposeStatus] = useState<StepStatus>("pending");
@@ -130,6 +140,10 @@ export function ActivePaymentState({
   const [idempotencyKey, setIdempotencyKey] = useState<string | null>(null);
   const [logs, setLogs] = useState<string[]>([]);
   const [showDevPanel, setShowDevPanel] = useState(false);
+
+  // Accessible screen reader announcements
+  const [announcement, setAnnouncement] = useState<string>("");
+  const [alertAnnouncement, setAlertAnnouncement] = useState<string>("");
 
   const selectedSwapOption = status.swapOptions?.find(
     (option) => option.sourceAsset === selectedSourceAsset,
@@ -357,6 +371,12 @@ export function ActivePaymentState({
   const handlePay = useCallback(async () => {
     if (!showPreview) {
       setShowPreview(true);
+      setReviewedSimulationIdentity(getSimulationIdentity(simulation));
+      setAnnouncement("Reviewing payment with the current transaction simulation.");
+      return;
+    }
+    if (reviewIsStale) {
+      setAlertAnnouncement("The simulation changed. Refresh the review before signing.");
       return;
     }
     if (isRestoring) {
@@ -405,6 +425,7 @@ export function ActivePaymentState({
   }, [connect, wallet.network, addLog]);
 
   const hasSwapOptions = status.swapOptions && status.swapOptions.length > 0;
+  const reviewIsStale = isFeeReserveReviewStale(simulation, reviewedSimulationIdentity);
 
   const summaryDetails = useMemo(() => {
     const details = [
@@ -914,7 +935,7 @@ export function ActivePaymentState({
       )}
 
       {showPreview && (
-        <div className="mb-6">
+        <div className="mb-6 space-y-4">
           <SigningSummary
             action="purchase"
             amount={{ value: parseFloat(status.amount), asset: status.asset }}
@@ -934,6 +955,11 @@ export function ActivePaymentState({
                   }
                 : undefined
             }
+          />
+          <SimulationCostDisclosure
+            simulation={simulation}
+            reviewedIdentity={reviewedSimulationIdentity}
+            onRefreshReview={handleRefreshReview}
           />
         </div>
       )}
@@ -977,9 +1003,12 @@ export function ActivePaymentState({
         <button
           type="button"
           onClick={handlePay}
+          disabled={reviewIsStale}
           aria-label={
             showPreview
-              ? `Confirm payment to ${status.username}`
+              ? reviewIsStale
+                ? "Refresh review before payment"
+                : `Confirm payment to ${status.username}`
               : `Review payment details for ${status.username}`
           }
           disabled={!wallet.connected}
@@ -989,7 +1018,11 @@ export function ActivePaymentState({
               : "bg-surface-strong text-subtle cursor-not-allowed"
           }`}
         >
-          {showPreview ? "Open Wallet & Pay" : "Review Payment"}
+          {reviewIsStale
+            ? "Refresh Review to Continue"
+            : showPreview
+              ? "Open Wallet & Pay"
+              : "Review Payment"}
         </button>
 
         <button
@@ -1004,6 +1037,14 @@ export function ActivePaymentState({
         <p role="status" aria-live="polite" className="sr-only">
           {copyStatus ?? ""}
         </p>
+
+        {/* Live region announcements for wallet connection, simulation, signing, and submission */}
+        <div className="sr-only" aria-live="polite" aria-atomic="true" role="status">
+          {announcement}
+        </div>
+        <div className="sr-only" aria-live="assertive" aria-atomic="true" role="alert">
+          {alertAnnouncement}
+        </div>
       </div>
 
       <div className="bg-brand-soft border border-blue-400/30 rounded-xl p-4">

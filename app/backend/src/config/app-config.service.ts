@@ -2,6 +2,17 @@ import { Injectable } from "@nestjs/common";
 import { ConfigService } from "@nestjs/config";
 
 import { EnvConfig } from "./env.schema";
+import { RateLimitProfileName } from "./rate-limit.config";
+
+export type RateLimitEnvOverrides = {
+  public: Partial<{ burst: number; burstTtlMs: number; sustained: number; sustainedTtlMs: number }>;
+  authenticated: Partial<{ burst: number; burstTtlMs: number; sustained: number; sustainedTtlMs: number }>;
+  webhooks: Partial<{ burst: number; burstTtlMs: number; sustained: number; sustainedTtlMs: number }>;
+  keyOrder: string;
+  allowlistCidrs: string;
+  allowlistApiKeys: string;
+  allowlistUserIds: string;
+};
 
 /**
  * Typed configuration service with centralized accessors for environment variables.
@@ -43,6 +54,12 @@ export class AppConfigService {
    */
   get network(): "testnet" | "mainnet" {
     return this.configService.get("NETWORK", { infer: true });
+  }
+
+  get contractRegistryManifestPublicKeys(): Record<string, string> {
+    const raw = this.configService.get("CONTRACT_REGISTRY_MANIFEST_PUBLIC_KEYS", { infer: true });
+    if (!raw) return {};
+    return JSON.parse(raw) as Record<string, string>;
   }
 
   /**
@@ -309,6 +326,24 @@ export class AppConfigService {
   }
 
   /**
+   * Redis connection URL (optional). Absent/empty disables Redis-backed features,
+   * which then fall back to in-memory stores.
+   */
+  get redisUrl(): string | undefined {
+    return this.configService.get("REDIS_URL", { infer: true });
+  }
+
+  /**
+   * Retention TTL (ms) for the last successful analytics report, served when the
+   * data source is unavailable. Defaults to 5 minutes.
+   */
+  get analyticsStaleCacheTtlMs(): number {
+    return this.configService.get("ANALYTICS_STALE_CACHE_TTL_MS", {
+      infer: true,
+    });
+  }
+
+  /**
    * Supabase service role key (optional). Used for admin database operations.
    */
   get supabaseServiceRoleKey(): string | undefined {
@@ -428,6 +463,33 @@ export class AppConfigService {
     return this.configService.get("ABUSE_SIGNAL_RETENTION_DAYS", {
       infer: true,
     });
+  }
+
+  /**
+   * Days to retain terminal (completed/failed/cancelled) background job records
+   * before they become eligible for cleanup. Active jobs are never pruned.
+   */
+  get jobRetentionDays(): number {
+    return this.configService.get("JOB_RETENTION_DAYS", { infer: true });
+  }
+
+  /**
+   * Maximum number of terminal job records deleted per cleanup page/batch.
+   * Bounds the work performed by a single retention cleanup pass.
+   */
+  get jobRetentionCleanupBatchSize(): number {
+    return this.configService.get("JOB_RETENTION_CLEANUP_BATCH_SIZE", {
+      infer: true,
+    });
+  }
+
+  /**
+   * Maximum serialized size (bytes) of a webhook event payload. Events whose
+   * serialized form exceeds this bound are rejected before enqueue rather than
+   * being partially sent.
+   */
+  get webhookMaxPayloadBytes(): number {
+    return this.configService.get("WEBHOOK_MAX_PAYLOAD_BYTES", { infer: true });
   }
 
   /**

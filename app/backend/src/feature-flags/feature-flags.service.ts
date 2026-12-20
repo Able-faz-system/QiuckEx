@@ -1,4 +1,5 @@
 import {
+  BadRequestException,
   Injectable,
   Logger,
   NotFoundException,
@@ -26,6 +27,36 @@ type CacheState = {
   source: 'store' | 'bootstrap' | 'cache';
   storeAvailable: boolean;
   expiresAt: number;
+};
+
+/**
+ * Environment-level deployment hold. While `frozen` is true, automatic
+ * production promotion is blocked for the environment. Validation workflows
+ * are unaffected.
+ */
+export type DeployFreezeState = {
+  environment: string;
+  frozen: boolean;
+  reason: string | null;
+  actor: string | null;
+  frozenAt: string | null;
+  overrideId: string | null;
+  /** Increments on every clear so in-flight runs started before it are not resumed. */
+  freezeGeneration: number;
+};
+
+export type DeployFreezeStatus = DeployFreezeState & {
+  /** Generation a promotion run must have started at to be eligible to resume. */
+  eligibleGeneration: number;
+};
+
+export type DeployFreezeOverrideResult = {
+  environment: string;
+  overrideId: string;
+  actor: string;
+  reason: string;
+  timestamp: string;
+  freezeGeneration: number;
 };
 
 const DEFAULT_FLAGS: FeatureFlagRecord[] = [
@@ -70,6 +101,94 @@ const DEFAULT_FLAGS: FeatureFlagRecord[] = [
     updatedAt: new Date(0).toISOString(),
     updatedBy: 'bootstrap',
   },
+  {
+    key: 'mainnet.operator_replay',
+    name: 'Mainnet Operator Replay',
+    description:
+      'Allows operators to replay failed notification and webhook deliveries on ' +
+      'mainnet. Replay re-sends a customer notification, so it is disabled by ' +
+      'default and must be enabled deliberately.',
+    enabled: false,
+    killSwitch: false,
+    rolloutPercentage: 0,
+    allowedUsers: [],
+    environments: ['production'],
+    metadata: { highRisk: true, flow: 'operator_replay', network: 'mainnet' },
+    updatedAt: new Date(0).toISOString(),
+    updatedBy: 'bootstrap',
+  },
+  // ── API compatibility gate ───────────────────────────────────────────────
+  // Safe default: disabled on mainnet (production), enabled on development/test.
+  {
+    key: 'api.compatibility_gate',
+    name: 'API Compatibility Gate',
+    description:
+      'Enforces API version compatibility checks on incoming requests. ' +
+      'Disabled by default on mainnet and enabled on development/test.',
+    enabled: true,
+    killSwitch: false,
+    rolloutPercentage: 100,
+    allowedUsers: [],
+    environments: ['development', 'test'],
+    metadata: { highRisk: false, flow: 'api_compatibility', network: 'testnet' },
+    updatedAt: new Date(0).toISOString(),
+    updatedBy: 'bootstrap',
+  },
+  // ── Governance flags (issues #306, #307) ─────────────────────────────────
+  // Enabled on local/test only: mainnet enforcement requires the policy review
+  // sign-off recorded in docs/policies/*.json (defaultDisabledNetworks).
+  {
+    key: 'assets.listing_policy',
+    name: 'Asset Listing Policy Enforcement',
+    description: 'Filters the served asset list by the published asset listing policy.',
+    enabled: true,
+    killSwitch: false,
+    rolloutPercentage: 100,
+    allowedUsers: [],
+    environments: ['development', 'test'],
+    metadata: { highRisk: false, flow: 'asset_listing', policy: 'quickex.asset-listing', network: 'testnet' },
+    updatedAt: new Date(0).toISOString(),
+    updatedBy: 'bootstrap',
+  },
+  {
+    key: 'assets.listing_decisions',
+    name: 'Asset Listing Decisions',
+    description: 'Allows governed list/suspend/delist/re-list decisions via the admin API.',
+    enabled: true,
+    killSwitch: false,
+    rolloutPercentage: 100,
+    allowedUsers: [],
+    environments: ['development', 'test'],
+    metadata: { highRisk: true, flow: 'asset_listing', policy: 'quickex.asset-listing', network: 'testnet' },
+    updatedAt: new Date(0).toISOString(),
+    updatedBy: 'bootstrap',
+  },
+  {
+    key: 'privacy.deletion_requests',
+    name: 'Privacy Deletion Requests',
+    description: 'Enables signed proof-of-control deletion request intake.',
+    enabled: true,
+    killSwitch: false,
+    rolloutPercentage: 100,
+    allowedUsers: [],
+    environments: ['development', 'test'],
+    metadata: { highRisk: false, flow: 'privacy', policy: 'quickex.data-retention', network: 'testnet' },
+    updatedAt: new Date(0).toISOString(),
+    updatedBy: 'bootstrap',
+  },
+  {
+    key: 'privacy.retention_sweep',
+    name: 'Privacy Retention Sweep',
+    description: 'Enables the scheduled retention sweep and its admin trigger.',
+    enabled: true,
+    killSwitch: false,
+    rolloutPercentage: 100,
+    allowedUsers: [],
+    environments: ['development', 'test'],
+    metadata: { highRisk: true, flow: 'privacy', policy: 'quickex.data-retention', network: 'testnet' },
+    updatedAt: new Date(0).toISOString(),
+    updatedBy: 'bootstrap',
+  },
   // ── Existing flags ────────────────────────────────────────────────────────
   {
     key: 'testnet.contract_writes',
@@ -110,12 +229,92 @@ const DEFAULT_FLAGS: FeatureFlagRecord[] = [
     updatedAt: new Date(0).toISOString(),
     updatedBy: 'bootstrap',
   },
+  // ── Username search ranking weights (issue #28) ───────────────────────────
+  // Defaults: isFeatured and lastActiveAt have the highest priority.
+  // Weights are relative (they are normalised internally before use).
+  {
+    key: 'username.ranking_weights',
+    name: 'Username Search Ranking Weights',
+    description:
+      'Configurable weights for the username search ranking formula. ' +
+      'Fields: similarity, transactionVolume, lastActiveAt, isFeatured. ' +
+      'Weights are normalised to sum to 1 before scoring.',
+    enabled: true,
+    killSwitch: false,
+    rolloutPercentage: 100,
+    allowedUsers: [],
+    environments: ['development', 'test', 'production'],
+    metadata: {
+      similarity: 1,
+      transactionVolume: 0.5,
+      lastActiveAt: 1,
+      isFeatured: 2,
+    },
+    updatedAt: new Date(0).toISOString(),
+    updatedBy: 'bootstrap',
+  },
+  // ── Username key rotation ────────────────────────────────────────────────
+  // Enabled on local/test only. Mainnet enablement requires operational sign-off
+  // and review of key-rotation endpoint exposure at production scale.
+  {
+    key: 'username.key_rotation',
+    name: 'Username Key Rotation',
+    description:
+      'Enables username key rotation endpoints. Disabled on mainnet by default ' +
+      'and must be enabled deliberately after operational sign-off.',
+    enabled: true,
+    killSwitch: false,
+    rolloutPercentage: 100,
+    allowedUsers: [],
+    environments: ['development', 'test'],
+    metadata: { highRisk: true, flow: 'username_key_rotation', network: 'testnet' },
+    updatedAt: new Date(0).toISOString(),
+    updatedBy: 'bootstrap',
+  },
+  // ── Username on-chain claim reconciliation (issue #193) ──────────────────
+  // Enabled on local/test only. Mainnet enablement requires operational sign-off
+  // and review of Horizon call volume at production scale.
+  {
+    key: 'username.claim_reconciliation',
+    name: 'Username Claim Reconciliation',
+    description:
+      'Enables on-chain username claim reconciliation against Stellar Horizon. ' +
+      'Flags claimed usernames whose owning Stellar account is no longer active.',
+    enabled: true,
+    killSwitch: false,
+    rolloutPercentage: 100,
+    allowedUsers: [],
+    environments: ['development', 'test'],
+    metadata: {
+      batchSize: 50,
+      retryMaxAttempts: 3,
+      retryBaseMs: 500,
+    },
+    updatedAt: new Date(0).toISOString(),
+    updatedBy: 'bootstrap',
+  },
+  {
+    key: 'merchant.payment_preferences',
+    name: 'Merchant Payment Preferences',
+    description:
+      'Enables wallet-authorized accepted asset and settlement preference management on Stellar testnet. ' +
+      'This setting never initiates or authorizes a payment or asset conversion.',
+    enabled: true,
+    killSwitch: false,
+    rolloutPercentage: 100,
+    allowedUsers: [],
+    environments: ['development', 'test'],
+    metadata: { highRisk: false, flow: 'merchant_payment_preferences', network: 'testnet' },
+    updatedAt: new Date(0).toISOString(),
+    updatedBy: 'bootstrap',
+  },
 ];
 
 @Injectable()
 export class FeatureFlagsService {
   private readonly logger = new Logger(FeatureFlagsService.name);
   private cache: CacheState | null = null;
+  private readonly deployFreezes = new Map<string, DeployFreezeState>();
 
   constructor(
     private readonly supabaseService: SupabaseService,
@@ -294,16 +493,6 @@ export class FeatureFlagsService {
         expiresAt: Date.now() + this.configService.featureFlagsCacheTtlMs,
       };
 
-      await this.auditService.log(
-        actor,
-        'feature_flag.updated',
-        key,
-        {
-          before: current,
-          after: persisted,
-        },
-      );
-
       return persisted;
     } catch (error) {
       this.logger.warn(
@@ -313,6 +502,212 @@ export class FeatureFlagsService {
         error: 'FEATURE_FLAG_STORE_UNAVAILABLE',
         message: 'Feature flag store is unavailable; safe defaults remain active.',
       });
+    }
+  }
+
+  // ── Deploy freeze ─────────────────────────────────────────────────────────
+
+  private normalizeEnvironment(environment: string): string {
+    const normalized = environment?.trim().toLowerCase();
+    if (!normalized) {
+      throw new BadRequestException({
+        error: 'INVALID_ENVIRONMENT',
+        message: 'An environment is required for deploy freeze operations.',
+      });
+    }
+    return normalized;
+  }
+
+  private getFreezeState(environment: string): DeployFreezeState {
+    const normalized = this.normalizeEnvironment(environment);
+    const existing = this.deployFreezes.get(normalized);
+    if (existing) {
+      return existing;
+    }
+    return {
+      environment: normalized,
+      frozen: false,
+      reason: null,
+      actor: null,
+      frozenAt: null,
+      overrideId: null,
+      freezeGeneration: 0,
+    };
+  }
+
+  async setFreeze(
+    environment: string,
+    reason: string,
+    actor: string,
+  ): Promise<DeployFreezeState> {
+    const normalized = this.normalizeEnvironment(environment);
+    const trimmedReason = reason?.trim();
+    if (!trimmedReason) {
+      throw new BadRequestException({
+        error: 'FREEZE_REASON_REQUIRED',
+        message: 'A reason is required to set a deploy freeze.',
+      });
+    }
+
+    const previous = this.getFreezeState(normalized);
+    const next: DeployFreezeState = {
+      ...previous,
+      frozen: true,
+      reason: trimmedReason,
+      actor,
+      frozenAt: new Date().toISOString(),
+      overrideId: null,
+    };
+    this.deployFreezes.set(normalized, next);
+
+    await this.recordFreezeAudit('deploy_freeze.set', next, actor, trimmedReason);
+    return { ...next };
+  }
+
+  async clearFreeze(environment: string, actor: string): Promise<DeployFreezeState> {
+    const normalized = this.normalizeEnvironment(environment);
+    const previous = this.getFreezeState(normalized);
+    const next: DeployFreezeState = {
+      ...previous,
+      frozen: false,
+      reason: null,
+      actor,
+      frozenAt: null,
+      overrideId: null,
+      freezeGeneration: previous.freezeGeneration + 1,
+    };
+    this.deployFreezes.set(normalized, next);
+
+    await this.recordFreezeAudit(
+      'deploy_freeze.clear',
+      next,
+      actor,
+      previous.reason ?? 'freeze cleared',
+    );
+    return { ...next };
+  }
+
+  async isFrozen(environment: string): Promise<boolean> {
+    return this.getFreezeState(environment).frozen;
+  }
+
+  async getFreezeStatus(environment: string): Promise<DeployFreezeStatus> {
+    const state = this.getFreezeState(environment);
+    return { ...state, eligibleGeneration: state.freezeGeneration };
+  }
+
+  /**
+   * Authorized override of a deploy freeze. The override is logged and returns
+   * an override id that must be presented by the promotion run.
+   */
+  async overrideFreeze(
+    environment: string,
+    reason: string,
+    actor: string,
+  ): Promise<DeployFreezeOverrideResult> {
+    const normalized = this.normalizeEnvironment(environment);
+    const trimmedReason = reason?.trim();
+    if (!trimmedReason) {
+      throw new BadRequestException({
+        error: 'OVERRIDE_REASON_REQUIRED',
+        message: 'A reason is required to override a deploy freeze.',
+      });
+    }
+
+    const state = this.getFreezeState(normalized);
+    if (!state.frozen) {
+      throw new BadRequestException({
+        error: 'NOT_FROZEN',
+        message: `Environment "${normalized}" is not frozen; no override is required.`,
+      });
+    }
+
+    const timestamp = new Date().toISOString();
+    const overrideId = createHash('sha256')
+      .update(`${normalized}:${actor}:${timestamp}:${state.freezeGeneration}`)
+      .digest('hex')
+      .slice(0, 32);
+
+    const next: DeployFreezeState = { ...state, overrideId };
+    this.deployFreezes.set(normalized, next);
+
+    await this.recordFreezeAudit(
+      'deploy_freeze.override',
+      next,
+      actor,
+      trimmedReason,
+      { overrideId, timestamp },
+    );
+
+    return {
+      environment: normalized,
+      overrideId,
+      actor,
+      reason: trimmedReason,
+      timestamp,
+      freezeGeneration: next.freezeGeneration,
+    };
+  }
+
+  /**
+   * Gate for promotion. Returns true only when the environment is not frozen,
+   * or when a valid override id is presented for the current freeze.
+   */
+  async assertPromotionAllowed(
+    environment: string,
+    options: { overrideId?: string } = {},
+  ): Promise<void> {
+    const state = this.getFreezeState(environment);
+    if (!state.frozen) {
+      return;
+    }
+    if (options.overrideId && state.overrideId && options.overrideId === state.overrideId) {
+      return;
+    }
+    throw new ServiceUnavailableException({
+      error: 'DEPLOY_FROZEN',
+      environment: state.environment,
+      reason: state.reason,
+      frozenAt: state.frozenAt,
+      message: `Deploy freeze is active for "${state.environment}"; promotion is blocked.`,
+    });
+  }
+
+  /**
+   * A promotion run is eligible to resume only if it started at or after the
+   * current freeze generation. Runs started before a clear are not resumed.
+   */
+  async isRunEligibleToResume(environment: string, runGeneration: number): Promise<boolean> {
+    const state = this.getFreezeState(environment);
+    return runGeneration >= state.freezeGeneration;
+  }
+
+  private async recordFreezeAudit(
+    action: string,
+    state: DeployFreezeState,
+    actor: string,
+    reason: string,
+    extra: Record<string, unknown> = {},
+  ): Promise<void> {
+    try {
+      await this.auditService.log({
+        action,
+        actor,
+        resourceType: 'deploy_freeze',
+        resourceId: state.environment,
+        metadata: {
+          environment: state.environment,
+          frozen: state.frozen,
+          reason,
+          timestamp: new Date().toISOString(),
+          freezeGeneration: state.freezeGeneration,
+          ...extra,
+        },
+      });
+    } catch (error) {
+      this.logger.warn(
+        `Failed to record deploy freeze audit entry (${action}) for ${state.environment}: ${(error as Error).message}`,
+      );
     }
   }
 

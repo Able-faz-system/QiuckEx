@@ -490,6 +490,7 @@ function MarketplacePageContent() {
 
       <ListingDetailModal
         listingId={detailListingId}
+          viewerPublicKey={resolvePublicKey()}
         isWatched={detailListingId ? isInWatchlist(detailListingId) : false}
         onClose={() => setDetailListingId(null)}
         onToggleWatchlist={(listing) =>

@@ -136,6 +136,92 @@ export class NotificationLogRepository {
     }
   }
 
+  async getDelivery(
+    publicKey: string,
+    channel: NotificationChannel,
+    eventType: string,
+    eventId: string,
+  ): Promise<{
+    id: string;
+    channel: NotificationChannel;
+    eventType: NotificationEventType;
+    eventId: string;
+    status: string;
+    attempts: number;
+    lastError?: string;
+    httpStatus?: number;
+    responseBody?: string;
+    createdAt: string;
+    updatedAt: string;
+    deliveredAt?: string;
+  } | null> {
+    const { data, error } = await this.supabase
+      .getClient()
+      .from("notification_log")
+      .select(
+        "id, channel, event_type, event_id, status, attempts, last_error, webhook_response_status, webhook_response_body, created_at, updated_at, webhook_delivered_at",
+      )
+      .eq("public_key", publicKey)
+      .eq("channel", channel)
+      .eq("event_type", eventType)
+      .eq("event_id", eventId)
+      .maybeSingle();
+
+    if (error) {
+      this.logger.error(
+        `Failed to fetch ${channel} delivery ${eventType}/${eventId}: ${error.message}`,
+      );
+      return null;
+    }
+
+    if (!data) return null;
+
+    return {
+      id: data.id,
+      channel: data.channel as NotificationChannel,
+      eventType: data.event_type as NotificationEventType,
+      eventId: data.event_id,
+      status: data.status,
+      attempts: data.attempts,
+      lastError: data.last_error ?? undefined,
+      httpStatus: data.webhook_response_status ?? undefined,
+      responseBody: data.webhook_response_body ?? undefined,
+      createdAt: data.created_at,
+      updatedAt: data.updated_at,
+      deliveredAt: data.webhook_delivered_at ?? undefined,
+    };
+  }
+
+  /**
+   * Reset a non-webhook delivery for a safe operator replay. The row is
+   * preserved (not deleted) so the audit trail and attempt history survive.
+   */
+  async resetNotificationForManualReplay(
+    publicKey: string,
+    channel: NotificationChannel,
+    eventType: NotificationEventType,
+    eventId: string,
+  ): Promise<void> {
+    const { error } = await this.supabase
+      .getClient()
+      .from("notification_log")
+      .update({
+        status: "pending",
+        attempts: 0,
+        last_error: null,
+      })
+      .eq("public_key", publicKey)
+      .eq("channel", channel)
+      .eq("event_type", eventType)
+      .eq("event_id", eventId);
+
+    if (error) {
+      this.logger.warn(
+        `Failed to reset ${channel} delivery for manual replay: ${error.message}`,
+      );
+    }
+  }
+
   async getWebhookDelivery(
     publicKey: string,
     eventType: string,
@@ -217,18 +303,26 @@ export class NotificationLogRepository {
 
   async getPendingRetries(maxAttempts: number): Promise<
     Array<{
+      id: string;
       publicKey: string;
       channel: NotificationChannel;
       eventType: NotificationEventType;
       eventId: string;
       attempts: number;
       lastFailedAt?: string;
+      /**
+       * Position of this delivery in creation order across the pending set
+       * (issue #276). Used to hold a later event back until every earlier
+       * unfinished event for the same resource has succeeded or been
+       * quarantined.
+       */
+      sequence: number;
     }>
   > {
     const { data, error } = await this.supabase
       .getClient()
       .from("notification_log")
-      .select("public_key, channel, event_type, event_id, attempts, updated_at")
+      .select("id, public_key, channel, event_type, event_id, attempts, updated_at, created_at")
       .eq("status", "failed")
       .lt("attempts", maxAttempts)
       .order("created_at", { ascending: true })
@@ -239,14 +333,47 @@ export class NotificationLogRepository {
       return [];
     }
 
-    return (data ?? []).map((r) => ({
+    return (data ?? []).map((r, index) => ({
+      id: r.id,
       publicKey: r.public_key,
       channel: r.channel as NotificationChannel,
       eventType: r.event_type as NotificationEventType,
       eventId: r.event_id,
       attempts: r.attempts,
       lastFailedAt: r.updated_at ?? undefined,
+      // Rows are ordered oldest-first, so the index is a stable per-resource
+      // ordering key that needs no additional column or sequence generator.
+      sequence: index + 1,
     }));
+  }
+
+  /**
+   * Move a delivery to the dead-letter state with a stable quarantine reason
+   * (issue #276).
+   *
+   * Quarantine is terminal for automatic retries: the row stops being returned
+   * by `getPendingRetries`, so the scheduler stops attempting it. Recovery is an
+   * explicit operator replay via `resetForManualReplay`.
+   */
+  async quarantine(
+    id: string,
+    reason: string,
+    lastError?: string,
+  ): Promise<void> {
+    const { error } = await this.supabase
+      .getClient()
+      .from("notification_log")
+      .update({
+        status: "dlq",
+        last_error: lastError ?? reason,
+        dlq_reason: reason,
+        quarantined_at: new Date().toISOString(),
+      })
+      .eq("id", id);
+
+    if (error) {
+      this.logger.warn(`Failed to quarantine delivery ${id}: ${error.message}`);
+    }
   }
 
   /** Move a log entry to DLQ status after exhausting all retries. */
@@ -646,5 +773,108 @@ export class NotificationLogRepository {
       lastDeliveryAt: lastDelivery?.webhook_delivered_at ?? undefined,
       lastError: lastDelivery?.last_error ?? undefined,
     };
+  }
+
+  /** List webhook deliveries that exhausted all retry attempts (DLQ). */
+  async getWebhookDlqEntries(
+    publicKey: string,
+    limit = 50,
+  ): Promise<
+    Array<{
+      id: string;
+      eventType: NotificationEventType;
+      eventId: string;
+      attempts: number;
+      lastError?: string;
+      httpStatus?: number;
+      responseBody?: string;
+      createdAt: string;
+      updatedAt?: string;
+    }>
+  > {
+    const effectiveLimit = Math.min(100, Math.max(1, limit));
+
+    const { data, error } = await this.supabase
+      .getClient()
+      .from("notification_log")
+      .select(
+        "id, event_type, event_id, attempts, last_error, webhook_response_status, webhook_response_body, created_at, updated_at",
+      )
+      .eq("public_key", publicKey)
+      .eq("channel", "webhook")
+      .eq("status", "dlq")
+      .order("updated_at", { ascending: false })
+      .limit(effectiveLimit);
+
+    if (error) {
+      this.logger.error(
+        `Failed to fetch webhook DLQ entries for ${publicKey}: ${error.message}`,
+      );
+      return [];
+    }
+
+    return (data ?? []).map((r) => ({
+      id: r.id,
+      eventType: r.event_type as NotificationEventType,
+      eventId: r.event_id,
+      attempts: r.attempts,
+      lastError: r.last_error ?? undefined,
+      httpStatus: r.webhook_response_status ?? undefined,
+      responseBody: r.webhook_response_body ?? undefined,
+      createdAt: r.created_at,
+      updatedAt: r.updated_at ?? undefined,
+    }));
+  }
+
+  /** Count webhook deliveries currently parked in the DLQ for a public key. */
+  async countWebhookDlq(publicKey: string): Promise<number> {
+    const { count, error } = await this.supabase
+      .getClient()
+      .from("notification_log")
+      .select("id", { count: "exact", head: true })
+      .eq("public_key", publicKey)
+      .eq("channel", "webhook")
+      .eq("status", "dlq");
+
+    if (error) {
+      this.logger.error(
+        `Failed to count webhook DLQ for ${publicKey}: ${error.message}`,
+      );
+      return 0;
+    }
+
+    return count ?? 0;
+  }
+
+  /** Delivery totals (sent/failed/dlq) used to derive success-rate metrics. */
+  async getWebhookDeliveryTotals(
+    publicKey: string,
+  ): Promise<{ sent: number; failed: number; dlq: number }> {
+    const client = this.supabase.getClient();
+
+    const count = async (status: string): Promise<number> => {
+      const { count, error } = await client
+        .from("notification_log")
+        .select("id", { count: "exact", head: true })
+        .eq("public_key", publicKey)
+        .eq("channel", "webhook")
+        .eq("status", status);
+
+      if (error) {
+        this.logger.error(
+          `Failed to count webhook ${status} for ${publicKey}: ${error.message}`,
+        );
+        return 0;
+      }
+      return count ?? 0;
+    };
+
+    const [sent, failed, dlq] = await Promise.all([
+      count("sent"),
+      count("failed"),
+      count("dlq"),
+    ]);
+
+    return { sent, failed, dlq };
   }
 }

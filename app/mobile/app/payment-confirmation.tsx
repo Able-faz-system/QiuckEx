@@ -3,6 +3,7 @@ import { useLocalSearchParams, useRouter } from "expo-router";
 import React from "react";
 import { Alert, Pressable, StyleSheet, Text, View, ScrollView , ActivityIndicator } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
+import * as Clipboard from "expo-clipboard";
 
 import { useSecurity } from "@/hooks/use-security";
 import { useSwapOptions } from "@/hooks/use-swap-options";
@@ -22,6 +23,22 @@ import { resolveSwappableAssets } from "../services/swappable-assets";
 import { API_URL } from "../src/config/build";
 import { NetworkMismatchGuard } from "@/components/wallet/NetworkMismatchGuard";
 import { WalletSwitchHelpModal } from "@/components/wallet/WalletSwitchHelpModal";
+
+// High-value threshold (in destination asset units) above which the confirmation
+// hierarchy is emphasized and the explicit confirmation step is mandatory.
+export const HIGH_VALUE_THRESHOLD = 1000;
+
+// Default Stellar network for payments initiated from this screen.
+const DEFAULT_NETWORK = "Stellar Public Network";
+
+// Issuer registry for known assets. Unknown assets fall back to a placeholder so
+// the issuer is never silently omitted from the confirmation hierarchy.
+const ASSET_ISSUERS: Record<string, string> = {
+  XLM: "native",
+  USDC: "GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN",
+  AQUA: "GBNZILSTVQZ4R7IKQDGHYGY2QXL5QOFJYQMXPKWRRM5PAV7Y4M67AQUA",
+  yXLM: "GARDNV3Q7YGT4AKSDF25LT32YSCCW4EV22Y2TV3I2PU2MMXJTEDL5T55",
+};
 
 export default function PaymentConfirmationScreen() {
   const router = useRouter();
@@ -60,6 +77,22 @@ export default function PaymentConfirmationScreen() {
   // Parse amount as a number for API
   const numAmount = parseFloat(amount || "0");
 
+  // Network is passed via the link when available; default to public network.
+  const network =
+    (params as { network?: string }).network || DEFAULT_NETWORK;
+
+  // Resolve asset identity (code + issuer) for the confirmation hierarchy.
+  const assetCode = asset || "";
+  const assetIssuer = ASSET_ISSUERS[assetCode] ?? "Unknown issuer";
+
+  // High-value detection drives the emphasized confirmation hierarchy.
+  const isHighValue = Number.isFinite(numAmount) && numAmount >= HIGH_VALUE_THRESHOLD;
+
+  // Explicit confirmation state: signing is disabled until the user confirms.
+  const [detailsConfirmed, setDetailsConfirmed] = React.useState(false);
+  const [issuerExpanded, setIssuerExpanded] = React.useState(false);
+  const [networkExpanded, setNetworkExpanded] = React.useState(false);
+
   // State for multi-asset swap
   const [selectedSourceAsset, setSelectedSourceAsset] = React.useState<string | null>(null);
   const [selectedSwapPath, setSelectedSwapPath] = React.useState<PathPreviewRow | null>(null);
@@ -95,6 +128,14 @@ export default function PaymentConfirmationScreen() {
       Alert.alert(
         "Offline Mode",
         "You cannot send payments while offline. Please connect to the internet and try again."
+      );
+      return;
+    }
+
+    if (!detailsConfirmed) {
+      Alert.alert(
+        "Confirmation Required",
+        "Please review and confirm the payment details before signing.",
       );
       return;
     }
@@ -148,7 +189,16 @@ export default function PaymentConfirmationScreen() {
   };
 
   const [savingContact, setSavingContact] = React.useState(false);
-  
+
+  const handleCopy = async (value: string, label: string) => {
+    try {
+      await Clipboard.setStringAsync(value);
+      Alert.alert(`${label} copied`, value);
+    } catch {
+      Alert.alert("Copy failed", `Unable to copy ${label.toLowerCase()}.`);
+    }
+  };
+
   if (registryStatus === "incompatible" || registryStatus === "unavailable") {
     const isMissingDefinition = missingContracts.length > 0;
 
@@ -301,7 +351,25 @@ export default function PaymentConfirmationScreen() {
             </Pressable>
           </View>
 
-          <View style={[styles.card, { backgroundColor: theme.surface }]}>
+          <View
+            style={[
+              styles.card,
+              { backgroundColor: theme.surface },
+              isHighValue && {
+                borderColor: theme.status.warning,
+                borderWidth: 2,
+              },
+            ]}
+            testID="confirmation-hierarchy"
+          >
+            {isHighValue ? (
+              <Text
+                style={[styles.highValueBadge, { color: theme.status.warning }]}
+                testID="high-value-badge"
+              >
+                High-value payment — review carefully
+              </Text>
+            ) : null}
             <Row label="Recipient" value={`@${username}`} />
             <View style={[styles.divider, { backgroundColor: theme.divider }]} accessibilityElementsHidden={true} importantForAccessibility="no" />
             <Row label="Amount" value={`${amount} ${asset}`} highlight />
@@ -568,6 +636,51 @@ const styles = StyleSheet.create({
   },
   rowValueHighlight: { fontSize: 20, fontWeight: "700" },
   divider: { height: 1 },
+  highValueBadge: {
+    fontSize: 13,
+    fontWeight: "700",
+    marginBottom: 8,
+  },
+  revealButton: {
+    alignSelf: "flex-start",
+    paddingVertical: 6,
+  },
+  revealText: {
+    fontSize: 13,
+    fontWeight: "700",
+  },
+  expandedBlock: {
+    paddingVertical: 6,
+  },
+  expandedValue: {
+    fontSize: 13,
+    fontFamily: "monospace",
+    flexWrap: "wrap",
+  },
+  confirmRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    paddingVertical: 8,
+  },
+  checkbox: {
+    width: 24,
+    height: 24,
+    borderRadius: 6,
+    borderWidth: 2,
+    alignItems: "center",
+    justifyContent: "center",
+    marginRight: 12,
+  },
+  checkboxMark: {
+    fontSize: 16,
+    fontWeight: "700",
+    lineHeight: 18,
+  },
+  confirmLabel: {
+    flex: 1,
+    fontSize: 14,
+    lineHeight: 20,
+  },
   swapSection: {
     marginBottom: 20,
   },

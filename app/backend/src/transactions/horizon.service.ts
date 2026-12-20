@@ -1,5 +1,6 @@
-import { Injectable, Logger, HttpException, HttpStatus } from '@nestjs/common';
+import { Injectable, Logger, HttpException, HttpStatus, Optional } from '@nestjs/common';
 import { Horizon } from '@stellar/stellar-sdk';
+import * as StellarSdk from '@stellar/stellar-sdk';
 import { LRUCache } from 'lru-cache';
 import { AppConfigService } from '../config/app-config.service';
 import { TransactionItemDto, TransactionResponseDto } from './dto/transaction.dto';
@@ -69,6 +70,20 @@ export class HorizonService {
     private readonly maxRetries = 3;
     private readonly baseDelay = 50; // 50ms — keeps all retries well within Jest's 5s timeout
     private readonly maxDelay = 30000;
+    private readonly circuitBreakerService: CircuitBreakerService | null;
+    private readonly redisCache: RedisCacheService | null;
+    private readonly fallbackCircuit: CircuitBreaker | null;
+
+    constructor(
+        private readonly configService: AppConfigService,
+        @Optional() circuitBreakerService?: CircuitBreakerService,
+        @Optional() redisCache?: RedisCacheService,
+    ) {
+        this.circuitBreakerService = circuitBreakerService ?? null;
+        this.redisCache = redisCache ?? null;
+        // Local, dependency-free circuit breaker used when the global
+        // CircuitBreakerService is not injected (e.g. isolated unit tests).
+        this.fallbackCircuit = this.circuitBreakerService ? null : new CircuitBreaker();
 
     constructor(private readonly configService: AppConfigService) {
         this.horizonUrl = this.configService.horizonUrl?.trim() ||
@@ -241,10 +256,25 @@ export class HorizonService {
         const cacheKey = `${this.configService.network}:${accountId}:${asset ?? 'any'}:${limit}:${cursor ?? 'start'}`;
 
         // Check cache first
-        const cached = this.cache.get(cacheKey);
+        const cached = await this.readCache(cacheKey);
         if (cached) {
-            this.logger.debug(`Cache hit for key: ${cacheKey}`);
+            this.logger.debug('Horizon payment cache hit');
             return cached;
+        }
+
+        // If the circuit is open, serve Redis-cached data (TTL 60s) instead
+        // of hitting the (presumably failing) Horizon API.
+        if (!this.getCircuit().isAllowed()) {
+            this.logger.warn('Horizon circuit open — serving cached payment data');
+            const fallback = await this.readCache(cacheKey);
+            if (fallback) return fallback;
+            throw new HttpException(
+                {
+                    statusCode: HttpStatus.SERVICE_UNAVAILABLE,
+                    error: 'Horizon service unavailable (circuit breaker open).',
+                },
+                HttpStatus.SERVICE_UNAVAILABLE,
+            );
         }
 
         // Check backoff status
@@ -254,7 +284,7 @@ export class HorizonService {
             const delay = this.calculateDelay(backoffInfo.attempts);
 
             if (timeSinceLastAttempt < delay) {
-                this.logger.warn(`Backoff in effect for key: ${cacheKey}. Delay: ${delay}ms`);
+                this.logger.warn(`Horizon payment backoff in effect. Delay: ${delay}ms`);
                 const secondsToWait = ((delay - timeSinceLastAttempt) / 1000).toFixed(3);
                 // Object WITHOUT a "message" key → NestJS sets this.message = "Http Exception".
                 // This matches .toThrow(new HttpException(expect.stringContaining(...), status))
@@ -289,11 +319,13 @@ export class HorizonService {
                 () => this.fetchFromHorizonWithRetry(accountId, asset, limit, cursor, cacheKey),
             );
 
+            this.recordCircuitSuccess();
+
             if (!wasInBackoff) {
-                this.cache.set(cacheKey, result);
-                this.logger.debug(`Cached result for key: ${cacheKey}`);
+                await this.writeCache(cacheKey, result);
+                this.logger.debug('Cached Horizon payment response');
             } else {
-                this.logger.debug(`Skipping cache on backoff-recovery call for key: ${cacheKey}`);
+                this.logger.debug('Skipping Horizon cache on backoff recovery');
             }
 
             return result;
@@ -301,8 +333,33 @@ export class HorizonService {
             const status = (error as { response?: { status?: number } })?.response?.status;
             if (status === 429 || (typeof status === 'number' && status >= 500)) {
                 this.updateBackoff(cacheKey);
+                this.recordCircuitFailure();
             }
             this.handleHorizonError(error);
+        }
+    }
+
+    async loadAccount(publicKey: string): Promise<StellarSdk.Account> {
+        try {
+            return await this.server.loadAccount(publicKey);
+        } catch (error) {
+            throw error;
+        }
+    }
+
+    async submitSignedTransaction(transaction: StellarSdk.Transaction): Promise<{ hash: string }> {
+        const result = await this.server.submitTransaction(transaction);
+        return { hash: result.hash };
+    }
+
+    async findTransaction(hash: string): Promise<{ hash: string } | null> {
+        try {
+            const result = await this.server.transactions().transaction(hash).call();
+            return { hash: result.hash };
+        } catch (error) {
+            const status = (error as { response?: { status?: number } })?.response?.status;
+            if (status === 404) return null;
+            throw error;
         }
     }
 
@@ -327,6 +384,7 @@ export class HorizonService {
                     query = query.cursor(cursor);
                 }
 
+                this.propagateCorrelationId();
                 const response = await query.call();
                 const records = response.records;
 
@@ -347,7 +405,7 @@ export class HorizonService {
                             const tx = await payment.transaction();
                             memo = tx.memo;
                         } catch {
-                            this.logger.warn(`Failed to fetch memo for transaction ${payment.transaction_hash}`);
+                            this.logger.warn('Failed to fetch payment memo');
                         }
 
                         let assetString = 'XLM';
@@ -380,7 +438,7 @@ export class HorizonService {
 
                 return {
                     items: filteredItems,
-                    nextCursor: records.length > 0
+                    nextCursor: records.length >= limit
                         ? records[records.length - 1].paging_token
                         : undefined,
                 };
@@ -468,8 +526,17 @@ export class HorizonService {
         return new Promise(resolve => setTimeout(resolve, ms));
     }
 
-    private handleHorizonError(error: unknown): never {
-        const err = error as { response?: { status: number; data: unknown }; message?: string };
+    /**
+     * Attach the current request correlation ID to every Horizon request before
+     * it is issued. Unset when no request scope is active (e.g. background jobs).
+     */
+    private propagateCorrelationId(): void {
+        const correlationId = getCurrentCorrelationId();
+        if (!correlationId) return;
+        // `httpClient` may be unavailable when the SDK is partially stubbed.
+        if (!this.server.httpClient?.defaults?.headers) return;
+        this.server.httpClient.defaults.headers[CORRELATION_ID_HEADER] = correlationId;
+    }
 
         if (err.response) {
             const status = err.response.status;

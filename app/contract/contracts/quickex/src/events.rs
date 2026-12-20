@@ -293,6 +293,12 @@ pub const EVENT_SCHEMAS: &[EventSchema] = &[
         schema_version: EVENT_SCHEMA_VERSION,
     },
     EventSchema {
+        name: "EscrowCleaned",
+        topics: &[EVENT_TOPIC_ESCROW, "EscrowCleaned", "escrow_id"],
+        payload_keys: &["schema_version", "status", "timestamp"],
+        schema_version: EVENT_SCHEMA_VERSION,
+    },
+    EventSchema {
         name: "EscrowDisputed",
         topics: &[EVENT_TOPIC_ESCROW, "EscrowDisputed", "escrow_id", "arbiter"],
         payload_keys: &["schema_version", "timestamp"],
@@ -382,6 +388,18 @@ pub const EVENT_SCHEMAS: &[EventSchema] = &[
             "schema_version",
             "timestamp",
             "token",
+        ],
+        schema_version: EVENT_SCHEMA_VERSION,
+    },
+    EventSchema {
+        name: "MilestoneCompleted",
+        topics: &[EVENT_TOPIC_ESCROW, "MilestoneCompleted", "escrow_id"],
+        payload_keys: &[
+            "milestone_id",
+            "milestone_amount",
+            "schema_version",
+            "timestamp",
+            "total_amount_paid",
         ],
         schema_version: EVENT_SCHEMA_VERSION,
     },
@@ -530,6 +548,21 @@ pub const EVENT_COMPATIBILITY: &[EventCompatibility] = &[
         current_version: EVENT_SCHEMA_VERSION,
         compatible_versions: &[EVENT_SCHEMA_VERSION],
     },
+    EventCompatibility {
+        name: "KeyRotationAnnounced",
+        current_version: EVENT_SCHEMA_VERSION,
+        compatible_versions: &[EVENT_SCHEMA_VERSION],
+    },
+    EventCompatibility {
+        name: "KeyRotationActivated",
+        current_version: EVENT_SCHEMA_VERSION,
+        compatible_versions: &[EVENT_SCHEMA_VERSION],
+    },
+    EventCompatibility {
+        name: "KeyRotationRevoked",
+        current_version: EVENT_SCHEMA_VERSION,
+        compatible_versions: &[EVENT_SCHEMA_VERSION],
+    },
 ];
 
 #[contractevent(topics = ["TOPIC_ADMIN", "EmergencyModeActivated"])]
@@ -601,6 +634,34 @@ pub(crate) fn publish_privacy_toggled(env: &Env, owner: Address, enabled: bool) 
         owner,
         schema_version: EVENT_SCHEMA_VERSION,
         enabled,
+        timestamp: env.ledger().timestamp(),
+    }
+    .publish(env);
+}
+
+#[contractevent(topics = ["TOPIC_PRIVACY", "PrivacyAccessAttempt"])]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PrivacyAccessAttemptEvent {
+    #[topic]
+    pub caller: Address,
+
+    pub owner: Address,
+    pub was_redacted: bool,
+    pub schema_version: u32,
+    pub timestamp: u64,
+}
+
+pub(crate) fn publish_privacy_access_attempt(
+    env: &Env,
+    caller: Address,
+    owner: Address,
+    was_redacted: bool,
+) {
+    PrivacyAccessAttemptEvent {
+        caller,
+        owner,
+        was_redacted,
+        schema_version: EVENT_SCHEMA_VERSION,
         timestamp: env.ledger().timestamp(),
     }
     .publish(env);
@@ -946,6 +1007,158 @@ pub(crate) fn publish_upgrade_completed(
     .publish(env);
 }
 
+#[contractevent(topics = ["TOPIC_ADMIN", "GovernanceConfigChanged"])]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GovernanceConfigChangedEvent {
+    pub schema_version: u32,
+    pub threshold: u32,
+    pub signer_count: u32,
+    pub signers: Vec<Address>,
+    pub timelock_secs: u64,
+    pub timestamp: u64,
+}
+
+pub(crate) fn publish_governance_config_changed(env: &Env, config: &GovernanceConfig) {
+    GovernanceConfigChangedEvent {
+        schema_version: EVENT_SCHEMA_VERSION,
+        threshold: config.threshold,
+        signer_count: config.signers.len(),
+        signers: config.signers.clone(),
+        timelock_secs: config.timelock_secs,
+        timestamp: env.ledger().timestamp(),
+    }
+    .publish(env);
+}
+
+#[contractevent(topics = ["TOPIC_ADMIN", "GovernanceProposalCreated"])]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GovernanceProposalCreatedEvent {
+    #[topic]
+    pub proposal_id: u64,
+    #[topic]
+    pub proposer: Address,
+    pub schema_version: u32,
+    pub action: GovernanceAction,
+    pub execute_after: u64,
+    pub timestamp: u64,
+}
+
+pub(crate) fn publish_governance_proposal_created(
+    env: &Env,
+    proposal_id: u64,
+    proposer: Address,
+    action: GovernanceAction,
+    execute_after: u64,
+) {
+    GovernanceProposalCreatedEvent {
+        proposal_id,
+        proposer,
+        schema_version: EVENT_SCHEMA_VERSION,
+        action,
+        execute_after,
+        timestamp: env.ledger().timestamp(),
+    }
+    .publish(env);
+}
+
+#[contractevent(topics = ["TOPIC_ADMIN", "GovernanceProposalApproved"])]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GovernanceProposalApprovedEvent {
+    #[topic]
+    pub proposal_id: u64,
+    #[topic]
+    pub signer: Address,
+    pub schema_version: u32,
+    pub approval_count: u32,
+    pub timestamp: u64,
+}
+
+pub(crate) fn publish_governance_proposal_approved(
+    env: &Env,
+    proposal_id: u64,
+    signer: Address,
+    approval_count: u32,
+) {
+    GovernanceProposalApprovedEvent {
+        proposal_id,
+        signer,
+        schema_version: EVENT_SCHEMA_VERSION,
+        approval_count,
+        timestamp: env.ledger().timestamp(),
+    }
+    .publish(env);
+}
+
+#[contractevent(topics = ["TOPIC_ADMIN", "GovernanceProposalCanceled"])]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GovernanceProposalCanceledEvent {
+    #[topic]
+    pub proposal_id: u64,
+    #[topic]
+    pub signer: Address,
+    pub schema_version: u32,
+    pub timestamp: u64,
+}
+
+pub(crate) fn publish_governance_proposal_canceled(env: &Env, proposal_id: u64, signer: Address) {
+    GovernanceProposalCanceledEvent {
+        proposal_id,
+        signer,
+        schema_version: EVENT_SCHEMA_VERSION,
+        timestamp: env.ledger().timestamp(),
+    }
+    .publish(env);
+}
+
+#[contractevent(topics = ["TOPIC_ADMIN", "GovernanceCancellationVote"])]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GovernanceCancellationVoteEvent {
+    #[topic]
+    pub proposal_id: u64,
+    #[topic]
+    pub signer: Address,
+    pub schema_version: u32,
+    pub vote_count: u32,
+    pub threshold: u32,
+    pub timestamp: u64,
+}
+
+pub(crate) fn publish_governance_cancellation_vote(
+    env: &Env,
+    proposal_id: u64,
+    signer: Address,
+    vote_count: u32,
+    threshold: u32,
+) {
+    GovernanceCancellationVoteEvent {
+        proposal_id,
+        signer,
+        schema_version: EVENT_SCHEMA_VERSION,
+        vote_count,
+        threshold,
+        timestamp: env.ledger().timestamp(),
+    }
+    .publish(env);
+}
+
+#[contractevent(topics = ["TOPIC_ADMIN", "GovernanceProposalExecuted"])]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GovernanceProposalExecutedEvent {
+    #[topic]
+    pub proposal_id: u64,
+    pub schema_version: u32,
+    pub timestamp: u64,
+}
+
+pub(crate) fn publish_governance_proposal_executed(env: &Env, proposal_id: u64) {
+    GovernanceProposalExecutedEvent {
+        proposal_id,
+        schema_version: EVENT_SCHEMA_VERSION,
+        timestamp: env.ledger().timestamp(),
+    }
+    .publish(env);
+}
+
 #[contractevent(topics = ["TOPIC_ADMIN", "ContractMigrated"])]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ContractMigratedEvent {
@@ -1072,6 +1285,19 @@ pub struct PartialPaymentEvent {
     pub timestamp: u64,
 }
 
+#[contractevent(topics = ["TOPIC_ESCROW", "MilestoneCompleted"])]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MilestoneCompletedEvent {
+    #[topic]
+    pub escrow_id: BytesN<32>,
+
+    pub schema_version: u32,
+    pub milestone_id: u32,
+    pub milestone_amount: i128,
+    pub total_amount_paid: i128,
+    pub timestamp: u64,
+}
+
 #[contractevent(topics = ["TOPIC_ESCROW", "EscrowFinalized"])]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct EscrowFinalizedEvent {
@@ -1086,6 +1312,31 @@ pub struct EscrowFinalizedEvent {
     pub total_amount: i128,
     pub timestamp: u64,
     pub receipt_reference: BytesN<32>,
+}
+
+#[contractevent(topics = ["TOPIC_ESCROW", "EscrowCleaned"])]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EscrowCleanedEvent {
+    #[topic]
+    pub escrow_id: BytesN<32>,
+
+    pub schema_version: u32,
+    pub status: u32,
+    pub timestamp: u64,
+}
+
+pub(crate) fn publish_escrow_cleaned(
+    env: &Env,
+    commitment: BytesN<32>,
+    status: crate::types::EscrowStatus,
+) {
+    EscrowCleanedEvent {
+        escrow_id: commitment,
+        schema_version: EVENT_SCHEMA_VERSION,
+        status: status as u32,
+        timestamp: env.ledger().timestamp(),
+    }
+    .publish(env);
 }
 
 #[contractevent(topics = ["TOPIC_ESCROW", "EscrowDisputed"])]
@@ -1215,6 +1466,24 @@ pub(crate) fn publish_partial_payment(
     .publish(env);
 }
 
+pub(crate) fn publish_milestone_completed(
+    env: &Env,
+    commitment: BytesN<32>,
+    milestone_id: u32,
+    milestone_amount: i128,
+    total_amount_paid: i128,
+) {
+    MilestoneCompletedEvent {
+        escrow_id: commitment,
+        schema_version: EVENT_SCHEMA_VERSION,
+        milestone_id,
+        milestone_amount,
+        total_amount_paid,
+        timestamp: env.ledger().timestamp(),
+    }
+    .publish(env);
+}
+
 pub(crate) fn publish_escrow_finalized(
     env: &Env,
     commitment: BytesN<32>,
@@ -1329,6 +1598,56 @@ pub(crate) fn publish_fee_config_changed(env: &Env, old_fee_bps: u32, fee_bps: u
     FeeConfigChangedEvent {
         old_fee_bps,
         fee_bps,
+        schema_version: EVENT_SCHEMA_VERSION,
+        timestamp: env.ledger().timestamp(),
+    }
+    .publish(env);
+}
+
+#[contractevent(topics = ["TOPIC_ADMIN", "TtlExtensionFeeConfigChanged"])]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TtlFeeConfigChangedEvent {
+    pub fee_per_second: i128,
+    pub min_fee: i128,
+    pub max_fee: i128,
+    pub schema_version: u32,
+    pub timestamp: u64,
+}
+
+pub type TtlExtensionFeeConfigChangedEvent = TtlFeeConfigChangedEvent;
+
+pub(crate) fn publish_ttl_extension_fee_config_changed(
+    env: &Env,
+    fee_per_second: i128,
+    min_fee: i128,
+    max_fee: i128,
+) {
+    TtlFeeConfigChangedEvent {
+        fee_per_second,
+        min_fee,
+        max_fee,
+        schema_version: EVENT_SCHEMA_VERSION,
+        timestamp: env.ledger().timestamp(),
+    }
+    .publish(env);
+}
+
+#[contractevent(topics = ["TOPIC_ADMIN", "UpgradeWindowChanged"])]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UpgradeWindowChangedEvent {
+    #[topic]
+    pub admin: Address,
+    pub start: u64,
+    pub end: u64,
+    pub schema_version: u32,
+    pub timestamp: u64,
+}
+
+pub(crate) fn publish_upgrade_window_changed(env: &Env, admin: &Address, start: u64, end: u64) {
+    UpgradeWindowChangedEvent {
+        admin: admin.clone(),
+        start,
+        end,
         schema_version: EVENT_SCHEMA_VERSION,
         timestamp: env.ledger().timestamp(),
     }

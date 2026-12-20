@@ -92,6 +92,29 @@ export const envSchema = Joi.object({
     .required()
     .description("Stellar network to connect to (testnet or mainnet)"),
 
+  CONTRACT_REGISTRY_MANIFEST_PUBLIC_KEYS: Joi.string()
+    .empty("")
+    .optional()
+    .custom((value, helpers) => {
+      let keys: unknown;
+      try {
+        keys = JSON.parse(value);
+      } catch {
+        return helpers.error('any.invalid');
+      }
+      if (!keys || typeof keys !== 'object' || Array.isArray(keys) || Object.keys(keys).length === 0) {
+        return helpers.error('any.invalid');
+      }
+      const validEntries = Object.entries(keys).every(([keyId, publicKey]) =>
+        /^[a-zA-Z0-9._-]{1,64}$/.test(keyId) &&
+        typeof publicKey === 'string' &&
+        publicKey.includes('-----BEGIN PUBLIC KEY-----') &&
+        publicKey.includes('-----END PUBLIC KEY-----'));
+      if (!validEntries) return helpers.error('any.invalid');
+      return value;
+    })
+    .description("JSON object mapping trusted deployment manifest key IDs to Ed25519 public-key PEMs"),
+
   STELLAR_NETWORK: Joi.string()
     .valid("testnet", "mainnet")
     .optional()
@@ -132,8 +155,30 @@ export const envSchema = Joi.object({
   SOROBAN_RPC_TIMEOUT_MS: Joi.number()
     .integer()
     .min(1000)
+    .max(60000)
     .default(10000)
     .description("Timeout in milliseconds for Soroban RPC requests"),
+
+  HORIZON_TIMEOUT_MS: Joi.number()
+    .integer()
+    .min(1000)
+    .max(60000)
+    .default(10000)
+    .description("Timeout in milliseconds for Horizon HTTP requests"),
+
+  SUPABASE_TIMEOUT_MS: Joi.number()
+    .integer()
+    .min(1000)
+    .max(60000)
+    .default(10000)
+    .description("Timeout in milliseconds for Supabase client requests"),
+
+  REDIS_TIMEOUT_MS: Joi.number()
+    .integer()
+    .min(100)
+    .max(30000)
+    .default(2000)
+    .description("Timeout in milliseconds for Redis commands"),
 
   SOROBAN_RPC_MAX_RETRIES: Joi.number()
     .integer()
@@ -516,9 +561,33 @@ export const envSchema = Joi.object({
       "Preferred key order for rate-limit identity. Allowed values: api_key,user_id,ip",
     ),
 
+  RATE_LIMIT_PROFILE: Joi.string()
+    .valid("local", "preview", "staging", "production", "testnet")
+    .optional()
+    .description(
+      "Optional explicit rate-limit profile. When omitted it is derived from ENVIRONMENT_NAME / NODE_ENV / NETWORK.",
+    ),
+
   // ---------------------------------------------------------------------------
   // Sentry Error Monitoring (optional; omit to disable)
   // ---------------------------------------------------------------------------
+
+  // Analytics stale-data fallback (graceful degradation when data source fails)
+  ANALYTICS_STALE_CACHE_TTL_MS: Joi.number()
+    .integer()
+    .min(1)
+    .default(5 * 60 * 1000)
+    .description(
+      "Retention TTL (ms) for the last successful analytics report served when the data source is unavailable.",
+    ),
+
+  // Redis (optional; Redi-backed health/caching features degrade gracefully)
+  REDIS_URL: Joi.string()
+    .empty("")
+    .optional()
+    .description(
+      "Redis connection URL (redis://...). When omitted, Redis-backed features use in-memory fallbacks.",
+    ),
 
   SENTRY_DSN: Joi.string()
     .uri({ scheme: ["http", "https"] })
@@ -542,9 +611,9 @@ export const envSchema = Joi.object({
     .min(0)
     .max(1)
     .optional()
-    .default(1.0)
+    .default(0.1)
     .description(
-      "Sentry performance traces sample rate (0.0 to 1.0). Default: 1.0",
+      "Sentry performance traces sample rate (0.0 to 1.0). Default: 0.1",
     ),
 
   SENTRY_PROFILES_SAMPLE_RATE: Joi.number()
@@ -655,6 +724,10 @@ export const envSchema = Joi.object({
     .empty("")
     .default("default-abuse-salt")
     .description("Salt for IP/UA hashing in abuse signals"),
+  MARKETPLACE_RESTRICTED_USERNAMES: Joi.string()
+    .allow("")
+    .default("")
+    .description("Comma-separated usernames blocked from marketplace listings"),
 
   // ── Idempotency Keys (BE-109) ───────────────────────────────────────────
   IDEMPOTENCY_RETENTION_HOURS: Joi.number()
@@ -877,6 +950,12 @@ export interface EnvConfig {
   RATE_LIMIT_TIER_EXPORT_SUSTAINED_LIMIT: number;
   RATE_LIMIT_TIER_EXPORT_SUSTAINED_TTL_MS: number;
   RATE_LIMIT_KEY_ORDER: string;
+  RATE_LIMIT_PROFILE?: "local" | "preview" | "staging" | "production" | "testnet";
+  RATE_LIMIT_ALLOWLIST_CIDRS?: string;
+  RATE_LIMIT_ALLOWLIST_API_KEYS?: string;
+  RATE_LIMIT_ALLOWLIST_USER_IDS?: string;
+  ANALYTICS_STALE_CACHE_TTL_MS: number;
+  REDIS_URL?: string;
   SENTRY_DSN?: string;
   SENTRY_ENVIRONMENT?: string;
   SENTRY_RELEASE?: string;

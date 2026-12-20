@@ -23,7 +23,7 @@ export interface DeepLinkRoute {
 
 export type DeepLinkResolution =
   | { route: DeepLinkRoute }
-  | { error: string }
+  | { error: string; code?: ParseErrorCode | 'UNAUTHORIZED_PATH' | 'UNSUPPORTED_SCHEME' | 'PHISHING_SUSPECTED' }
   | { ignored: true };
 
 function collectSearchParams(url: URL): Record<string, string> {
@@ -43,6 +43,11 @@ export function parseTransactionDeepLink(
 ): { id: string; params: Record<string, string> } | null {
   try {
     const url = new URL(raw);
+
+    // Prevent path traversal or invalid host
+    if (url.pathname.includes('..') || url.pathname.includes('%2e%2e')) {
+      return null;
+    }
 
     if (url.protocol === `${QUICKEX_SCHEME}:`) {
       // The WHATWG URL parser treats the first segment of a scheme URL as the
@@ -110,6 +115,7 @@ function looksLikePaymentLink(raw: string): boolean {
 }
 
 export function resolveDeepLink(raw: string): DeepLinkResolution {
+  const startTime = Date.now();
   const trimmed = raw.trim();
   if (!trimmed) {
     return { ignored: true };
@@ -134,6 +140,14 @@ export function resolveDeepLink(raw: string): DeepLinkResolution {
 
   const paymentResult = parsePaymentLink(trimmed);
   if (paymentResult.valid) {
+    const latencyMs = Date.now() - startTime;
+    logResolutionMetric({
+      event: 'deep_link_resolution',
+      success: true,
+      pathname: '/payment-confirmation',
+      latencyMs,
+    });
+
     return {
       route: {
         pathname: '/payment-confirmation',
@@ -143,6 +157,8 @@ export function resolveDeepLink(raw: string): DeepLinkResolution {
           asset: paymentResult.data.asset,
           ...(paymentResult.data.memo ? { memo: paymentResult.data.memo } : {}),
           privacy: String(paymentResult.data.privacy),
+          ...(paymentResult.data.expires ? { expires: String(paymentResult.data.expires) } : {}),
+          ...(paymentResult.data.nonce ? { nonce: paymentResult.data.nonce } : {}),
         },
       },
     };
@@ -150,6 +166,14 @@ export function resolveDeepLink(raw: string): DeepLinkResolution {
 
   const transactionResult = parseTransactionDeepLink(trimmed);
   if (transactionResult) {
+    const latencyMs = Date.now() - startTime;
+    logResolutionMetric({
+      event: 'deep_link_resolution',
+      success: true,
+      pathname: '/transaction/[id]',
+      latencyMs,
+    });
+
     return {
       route: {
         pathname: '/transaction/[id]',
@@ -162,10 +186,27 @@ export function resolveDeepLink(raw: string): DeepLinkResolution {
   }
 
   if (isQuickExLink(trimmed)) {
+    const latencyMs = Date.now() - startTime;
+    const isPayment = looksLikePaymentLink(trimmed);
+    const errorCode = isPayment && !paymentResult.valid ? paymentResult.code : 'UNAUTHORIZED_PATH';
+    const errorMessage = isPayment && !paymentResult.valid
+      ? (paymentResult.code === 'INVALID_URL' ? 'Unsupported or expired QuickEx link.' : paymentResult.error)
+      : 'Unsupported or expired QuickEx link.';
+
+    logResolutionMetric({
+      event: 'deep_link_resolution',
+      success: false,
+      errorCode,
+      latencyMs,
+    });
+
+    if (errorMessage === 'Unsupported or expired QuickEx link.') {
+      return { error: errorMessage };
+    }
+
     return {
-      error: looksLikePaymentLink(trimmed)
-        ? paymentResult.error ?? 'Unsupported or expired QuickEx link.'
-        : 'Unsupported or expired QuickEx link.',
+      error: errorMessage,
+      code: errorCode,
     };
   }
 

@@ -1,11 +1,17 @@
 import { Test, TestingModule } from '@nestjs/testing';
-import { ConflictException, ForbiddenException } from '@nestjs/common';
+import {
+  BadRequestException,
+  ConflictException,
+  ForbiddenException,
+  ServiceUnavailableException,
+} from '@nestjs/common';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import { UsernamesController } from './usernames.controller';
 import { UsernamesService } from './usernames.service';
 import {
   UsernameConflictError,
   UsernameLimitExceededError,
+  UsernameClaimInvalidError,
 } from './errors';
 import { createInMemorySeedStore } from '../testing/in-memory-seed.store';
 import { createTestIsolation } from '../testing/test-isolation.util';
@@ -35,10 +41,12 @@ describe('UsernamesController', () => {
     jest.clearAllMocks();
 
     const mockCreate = jest.fn().mockResolvedValue({ ok: true });
+    const mockVerifyAndCreateClaim = jest.fn().mockResolvedValue({ ok: true });
     const mockListByPublicKey = jest.fn().mockResolvedValue([]);
     const mockGetTrendingCreators = jest.fn().mockResolvedValue({ data: [], next_cursor: null, has_more: false });
     const mockGetRecentlyActiveUsers = jest.fn().mockResolvedValue({ data: [], next_cursor: null, has_more: false });
     const mockGetFeaturedCreators = jest.fn().mockResolvedValue({ data: [], next_cursor: null, has_more: false });
+    const mockUpdateProfile = jest.fn().mockResolvedValue({ ok: true });
     const mockEmit = jest.fn();
 
     const module: TestingModule = await Test.createTestingModule({
@@ -48,6 +56,7 @@ describe('UsernamesController', () => {
           provide: UsernamesService,
           useValue: {
             create: mockCreate,
+            verifyAndCreateClaim: mockVerifyAndCreateClaim,
             listByPublicKey: mockListByPublicKey,
             getTrendingCreators: mockGetTrendingCreators,
             getRecentlyActiveUsers: mockGetRecentlyActiveUsers,
@@ -112,6 +121,58 @@ describe('UsernamesController', () => {
       const err = await controller.createUsername(body).catch((e) => e);
       expect(err).toBeInstanceOf(ForbiddenException);
       expect(err.response).toMatchObject({ code: 'USERNAME_LIMIT_EXCEEDED' });
+    });
+  });
+
+  describe('claimUsername', () => {
+    it('verifies and creates a claim, then emits username.claimed', async () => {
+      const body = {
+        username: 'alice_123',
+        signature: `${Date.now()}.base64-signature`,
+        publicKey: validPublicKey,
+      };
+
+      await expect(controller.claimUsername(body)).resolves.toEqual({ ok: true });
+      expect(usernamesService.verifyAndCreateClaim).toHaveBeenCalledWith(
+        body.username,
+        body.signature,
+        body.publicKey,
+      );
+      expect(eventEmitter.emit).toHaveBeenCalledWith(
+        'username.claimed',
+        expect.objectContaining({ username: body.username, publicKey: body.publicKey }),
+      );
+    });
+
+    it('rejects an invalid claim signature', async () => {
+      usernamesService.verifyAndCreateClaim.mockRejectedValueOnce(
+        new UsernameClaimInvalidError(),
+      );
+
+      const err = await controller.claimUsername({
+        username: 'alice_123',
+        signature: 'expired.signature',
+        publicKey: validPublicKey,
+      }).catch((error) => error);
+
+      expect(err).toBeInstanceOf(BadRequestException);
+      expect(err.response).toMatchObject({ code: 'USERNAME_CLAIM_INVALID' });
+      expect(eventEmitter.emit).not.toHaveBeenCalled();
+    });
+
+    it('rejects a taken username', async () => {
+      usernamesService.verifyAndCreateClaim.mockRejectedValueOnce(
+        new UsernameConflictError('alice_123'),
+      );
+
+      const err = await controller.claimUsername({
+        username: 'alice_123',
+        signature: `${Date.now()}.base64-signature`,
+        publicKey: validPublicKey,
+      }).catch((error) => error);
+
+      expect(err).toBeInstanceOf(ConflictException);
+      expect(err.response).toMatchObject({ code: 'USERNAME_CONFLICT' });
     });
   });
 
@@ -181,6 +242,70 @@ describe('UsernamesController', () => {
       );
       expect(result.has_more).toBe(false);
       expect(result.next_cursor).toBeNull();
+    });
+  });
+
+  describe('updateProfile', () => {
+    const body = {
+      publicKey: validPublicKey,
+      displayName: 'Alice',
+      bio: 'Hello world',
+    };
+
+    it('returns ok: true on success', async () => {
+      const result = await controller.updateProfile(body);
+      expect(result).toEqual({ ok: true });
+      expect(usernamesService.updateProfile).toHaveBeenCalledWith(
+        validPublicKey,
+        expect.objectContaining({ displayName: 'Alice', bio: 'Hello world' }),
+      );
+    });
+
+    it('throws ConflictException with USERNAME_CONFLICT on conflict', async () => {
+      usernamesService.updateProfile.mockRejectedValueOnce(
+        new UsernameConflictError('taken'),
+      );
+      const err = await controller.updateProfile(body).catch((e) => e);
+      expect(err).toBeInstanceOf(ConflictException);
+      expect(err.response).toMatchObject({ code: 'USERNAME_CONFLICT' });
+    });
+
+    it('throws ForbiddenException with USERNAME_NOT_OWNED when not owned', async () => {
+      usernamesService.updateProfile.mockRejectedValueOnce(
+        new ForbiddenException({
+          code: 'USERNAME_NOT_OWNED',
+          message: 'Profile not owned by wallet',
+        }),
+      );
+      const err = await controller.updateProfile(body).catch((e) => e);
+      expect(err).toBeInstanceOf(ForbiddenException);
+      expect(err.response).toMatchObject({ code: 'USERNAME_NOT_OWNED' });
+    });
+
+    it('throws BadRequestException with USERNAME_PROFILE_INVALID on malformed payload', async () => {
+      usernamesService.updateProfile.mockRejectedValueOnce(
+        new BadRequestException({
+          code: 'USERNAME_PROFILE_INVALID',
+          message: 'Invalid profile payload',
+        }),
+      );
+      const err = await controller.updateProfile(body).catch((e) => e);
+      expect(err).toBeInstanceOf(BadRequestException);
+      expect(err.response).toMatchObject({ code: 'USERNAME_PROFILE_INVALID' });
+    });
+
+    it('throws ServiceUnavailableException with USERNAME_DEPENDENCY_UNAVAILABLE on dependency failure', async () => {
+      usernamesService.updateProfile.mockRejectedValueOnce(
+        new ServiceUnavailableException({
+          code: 'USERNAME_DEPENDENCY_UNAVAILABLE',
+          message: 'Dependency unavailable',
+        }),
+      );
+      const err = await controller.updateProfile(body).catch((e) => e);
+      expect(err).toBeInstanceOf(ServiceUnavailableException);
+      expect(err.response).toMatchObject({
+        code: 'USERNAME_DEPENDENCY_UNAVAILABLE',
+      });
     });
   });
 

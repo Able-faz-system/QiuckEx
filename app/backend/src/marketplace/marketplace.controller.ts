@@ -10,7 +10,9 @@ import {
   BadRequestException,
   ForbiddenException,
   ConflictException,
+  TooManyRequestsException,
 } from '@nestjs/common';
+import { Throttle } from '@nestjs/throttler';
 import {
   ApiBody,
   ApiOperation,
@@ -138,6 +140,7 @@ export class MarketplaceController {
   @ApiResponse({ status: 200, description: 'Listing cancelled' })
   @ApiResponse({ status: 403, description: 'Not the seller' })
   @ApiResponse({ status: 404, description: 'Listing not found' })
+  @ApiResponse({ status: 429, description: 'Marketplace action limit exceeded' })
   async cancelListing(
     @Param('listingId') listingId: string,
     @Body() body: CancelListingDto,
@@ -161,6 +164,7 @@ export class MarketplaceController {
   @ApiResponse({ status: 201, description: 'Bid placed' })
   @ApiResponse({ status: 400, description: 'Seller cannot bid on own listing' })
   @ApiResponse({ status: 404, description: 'Listing not found' })
+  @ApiResponse({ status: 429, description: 'Marketplace action limit exceeded' })
   async placeBid(
     @Param('listingId') listingId: string,
     @Body() body: PlaceBidDto,
@@ -170,6 +174,8 @@ export class MarketplaceController {
         listingId,
         body.bidderPublicKey,
         body.bidAmount,
+        body.signature,
+        body.signedAt,
       );
       return { bid };
     } catch (err) {
@@ -251,6 +257,11 @@ export class MarketplaceController {
       case MarketplaceErrorCode.ALREADY_LISTED:
       case MarketplaceErrorCode.PAYMENT_ALREADY_USED:
         throw new ConflictException({ code: err.code, message: err.message });
+      case MarketplaceErrorCode.LISTING_LIMIT_REACHED:
+      case MarketplaceErrorCode.BID_LIMIT_REACHED:
+        throw new TooManyRequestsException({ code: err.code, message: err.message });
+      case MarketplaceErrorCode.COMPLIANCE_RESTRICTED:
+        throw new ForbiddenException({ code: err.code, message: err.message });
       default:
         throw new BadRequestException({ code: err.code, message: err.message });
     }

@@ -15,6 +15,7 @@ import {
 import { ApiOperation, ApiQuery, ApiResponse, ApiTags } from '@nestjs/swagger';
 
 import { ReconciliationWorkerService } from './reconciliation-worker.service';
+import { ReconciliationService } from './reconciliation.service';
 import { BackfillService, BackfillConfig, BackfillProgress, BackfillResult } from './backfill.service';
 import { AutoMatchService } from './auto-match.service';
 import { UnmatchedQueueRepository } from './unmatched-queue.repository';
@@ -117,6 +118,28 @@ export class ReconciliationController {
     return {
       running: this.worker.running,
       lastReport: this.worker.getLastReport(),
+    };
+  }
+
+  @Get('dashboard')
+  @ApiOperation({ summary: 'Return operator indexer and reconciliation health' })
+  @ApiResponse({ status: 200, description: 'Indexer lag and latest reconciliation divergence' })
+  async getOperatorDashboard() {
+    const report = await this.reconciliation.getLatestReport();
+
+    return {
+      generatedAt: new Date().toISOString(),
+      indexer: this.indexerLag.getStatus(),
+      reconciliation: {
+        running: this.worker.running,
+        lastRunAt: report?.completedAt ?? null,
+        runId: report?.runId ?? null,
+        divergenceCount:
+          report?.metrics?.total_divergences ?? report?.divergences?.length ?? null,
+        divergenceRate: report?.divergence_rate ?? null,
+        alert: report?.alert ?? null,
+        divergences: report?.divergences ?? [],
+      },
     };
   }
 

@@ -7,10 +7,15 @@ import { fetchWithAuth } from "@/lib/api";
 
 interface TeamMember {
   id: string;
-  name: string;
+  user_id: string;
   email: string;
-  role: "admin" | "operator" | "viewer";
+  name: string | null;
+  role: TeamRole;
+  joined_at: string;
+  last_active_at: string | null;
   status: "active" | "pending";
+  joinedAt: string;
+  lastActiveAt: string | null;
 }
 
 type TeamResponse = { members: TeamMember[]; currentRole: "admin" | "member" | "read_only" };
@@ -95,40 +100,143 @@ export default function TeamSettings() {
     }
   };
 
+  const handleRoleChange = async (member: TeamMember, newRole: TeamRole) => {
+    if (!team || !isAdmin) return;
+    if (newRole === "owner") return; // use transfer ownership
+    try {
+      const updated = await apiFetch<TeamMember>(
+        `/teams/${team.id}/members/${member.id}/role`,
+        {
+          method: "PUT",
+          body: JSON.stringify({ role: newRole }),
+        },
+      );
+      setMembers((prev) => prev.map((m) => (m.id === updated.id ? updated : m)));
+    } catch (err) {
+      setError((err as Error).message);
+    }
+  };
+
+  const handleRemoveMember = async (member: TeamMember) => {
+    if (!team || !isOwner) return;
+    if (!window.confirm(`Remove ${member.email} from the team?`)) return;
+    try {
+      await apiFetch(`/teams/${team.id}/members/${member.id}`, {
+        method: "DELETE",
+      });
+      setMembers((prev) => prev.filter((m) => m.id !== member.id));
+    } catch (err) {
+      setError((err as Error).message);
+    }
+  };
+
+  const handleGenerateInviteLink = async () => {
+    if (!team) return;
+    setGeneratingLink(true);
+    try {
+      const link = await apiFetch<InviteLink>(`/teams/${team.id}/invite-link`, {
+        method: "POST",
+        body: JSON.stringify({ role: inviteLinkRole }),
+      });
+      setInviteLink(link);
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setGeneratingLink(false);
+    }
+  };
+
+  const handleCopyLink = async () => {
+    if (!inviteLink) return;
+    try {
+      await navigator.clipboard.writeText(inviteLink.invite_url);
+      setLinkCopied(true);
+      setTimeout(() => setLinkCopied(false), 2000);
+    } catch {
+      // fallback
+    }
+  };
+
+  // ---------------------------------------------------------------------------
+  // Render helpers
+  // ---------------------------------------------------------------------------
+
+  const RoleBadge = ({ role }: { role: TeamRole }) => (
+    <span
+      className={`px-2 py-0.5 rounded-md text-[10px] font-black uppercase tracking-widest border border-current/20 ${ROLE_COLORS[role]}`}
+    >
+      {role}
+    </span>
+  );
+
+  // ---------------------------------------------------------------------------
+  // Render
+  // ---------------------------------------------------------------------------
+
   return (
     <div className="relative min-h-screen text-foreground">
-      {/* Background glows */}
+      {/* Background glow */}
       <div className="fixed top-[-20%] left-[-30%] w-[60%] h-[60%] bg-indigo-500/10 blur-[120px] rounded-full" />
 
-      {/* DESKTOP SIDEBAR (Reused from settings) */}
+      {/* Sidebar */}
       <aside className="hidden md:flex w-72 h-screen fixed left-0 top-0 border-r border-border bg-card backdrop-blur-3xl flex-col z-20">
         <nav className="flex-1 px-4 py-30 space-y-2">
-          <Link href="/dashboard" className="flex items-center gap-3 px-4 py-3 text-subtle hover:text-foreground hover:bg-surface rounded-2xl font-semibold transition">
+          <Link
+            href="/dashboard"
+            className="flex items-center gap-3 px-4 py-3 text-subtle hover:text-foreground hover:bg-surface rounded-2xl font-semibold transition"
+          >
             <span>📊</span> Dashboard
           </Link>
-          <Link href="/settings" className="flex items-center gap-3 px-4 py-3 text-subtle hover:text-foreground hover:bg-surface rounded-2xl font-semibold transition">
+          <Link
+            href="/settings"
+            className="flex items-center gap-3 px-4 py-3 text-subtle hover:text-foreground hover:bg-surface rounded-2xl font-semibold transition"
+          >
             <span>⚙️</span> Profile Settings
           </Link>
-          <Link href="/settings/teams" className="flex items-center gap-3 px-4 py-3 bg-surface border border-border rounded-2xl font-bold">
+          <Link
+            href="/settings/teams"
+            className="flex items-center gap-3 px-4 py-3 bg-surface border border-border rounded-2xl font-bold"
+          >
             <span className="text-indigo-400">👥</span> Team Management
+          </Link>
+          <Link
+            href="/settings/developer"
+            className="flex items-center gap-3 px-4 py-3 text-subtle hover:text-foreground hover:bg-surface rounded-2xl font-semibold transition"
+          >
+            <span>🔑</span> Developer
           </Link>
         </nav>
       </aside>
 
       <main className="relative z-10 p-4 sm:p-6 md:p-12 md:ml-72">
+        {/* Page header */}
         <header className="mb-10">
-          <h1 className="text-3xl font-black tracking-tight mb-2">Team Management</h1>
-          <p className="text-subtle font-medium">Manage members, roles, and workspace permissions.</p>
+          <h1 className="text-3xl font-black tracking-tight mb-2">
+            Team Management
+          </h1>
+          <p className="text-subtle font-medium">
+            Manage members, roles, and workspace permissions.
+          </p>
         </header>
 
+        {/* Sub-nav */}
         <nav className="flex gap-3 mb-8">
-          <Link href="/settings" className="px-4 py-2 rounded-xl border border-border-strong text-sm font-semibold hover:bg-surface transition">
+          <Link
+            href="/settings"
+            className="px-4 py-2 rounded-xl border border-border-strong text-sm font-semibold hover:bg-surface transition"
+          >
             General
           </Link>
-          <Link href="/settings/teams" className="px-4 py-2 rounded-xl border border-border-strong bg-surface-strong text-sm font-semibold">
+          <Link
+            href="/settings/teams"
+            className="px-4 py-2 rounded-xl border border-border-strong bg-surface-strong text-sm font-semibold"
+          >
             Team
           </Link>
-          <Link href="/settings/developer" className="px-4 py-2 rounded-xl border border-border-strong text-sm font-semibold hover:bg-surface transition">
+          <Link
+            href="/settings/developer"
+            className="px-4 py-2 rounded-xl border border-border-strong text-sm font-semibold hover:bg-surface transition"
+          >
             Developer
           </Link>
         </nav>
@@ -141,12 +249,10 @@ export default function TeamSettings() {
               disabled={userRole !== "admin"}
               className={`px-4 py-2 bg-indigo-500 text-white text-sm font-bold rounded-xl transition ${userRole !== "admin" ? "opacity-50 cursor-not-allowed" : "hover:scale-105"}`}
             >
-              + Invite Member
-              {userRole !== "admin" && (
-                <span className="block text-[10px] text-brand font-medium">Admin only</span>
-              )}
+              ✕
             </button>
           </div>
+        )}
 
           <div className="overflow-x-auto">
             <table className="w-full text-left">
@@ -200,15 +306,13 @@ export default function TeamSettings() {
                         disabled={userRole !== "admin"}
                         className="p-2 text-subtle hover:text-red-500 transition disabled:opacity-0"
                       >
-                        🗑️
+                        {linkCopied ? "✓ Copied" : "Copy"}
                       </button>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        </div>
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
 
         {inviteOpen && (
           <div className="fixed inset-0 z-30 flex items-center justify-center bg-black/60 p-4">
@@ -239,7 +343,52 @@ export default function TeamSettings() {
             <p className="text-sm text-subtle">Read-only access to dashboard and analytics. Cannot perform any actions.</p>
           </div>
         </div>
-      </main>
+      )}
+
+      {/* ------------------------------------------------------------------- */}
+      {/* Create team modal                                                    */}
+      {/* ------------------------------------------------------------------- */}
+      {showCreateTeam && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-4">
+          <div className="w-full max-w-md bg-card border border-border rounded-3xl p-8 shadow-2xl">
+            <h3 className="text-xl font-black mb-1">Create Team</h3>
+            <p className="text-subtle text-sm mb-6">
+              Start a new workspace for your team.
+            </p>
+            <div>
+              <label className="block text-xs font-bold text-subtle mb-1 uppercase tracking-wider">
+                Team Name *
+              </label>
+              <input
+                type="text"
+                value={newTeamName}
+                onChange={(e) => setNewTeamName(e.target.value)}
+                placeholder="Engineering"
+                maxLength={64}
+                className="w-full bg-surface border border-border-strong rounded-xl px-4 py-3 text-sm outline-none focus:border-indigo-500 transition"
+              />
+            </div>
+            <div className="mt-6 flex gap-3">
+              <button
+                onClick={() => {
+                  setShowCreateTeam(false);
+                  setNewTeamName("");
+                }}
+                className="flex-1 px-4 py-3 border border-border-strong rounded-xl text-sm font-bold hover:bg-surface transition"
+              >
+                Cancel
+              </button>
+              <button
+                onClick={handleCreateTeam}
+                disabled={creatingTeam || !newTeamName.trim()}
+                className="flex-1 px-4 py-3 bg-indigo-500 text-white rounded-xl text-sm font-bold hover:bg-indigo-400 transition disabled:opacity-50"
+              >
+                {creatingTeam ? "Creating…" : "Create Team"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

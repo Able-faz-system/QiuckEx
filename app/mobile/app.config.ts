@@ -88,11 +88,5 @@ export default ({ config }: { config: any }) => ({
         ...appJson.expo.ios.infoPlist,
       },
     },
-    android: {
-      ...appJson.expo.android,
-      package: androidPackage(appEnv),
-      versionCode: androidVersionCode,
-      intentFilters: appJson.expo.android.intentFilters,
-    },
-  },
-});
+  };
+};

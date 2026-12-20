@@ -2,6 +2,7 @@ import { Test, TestingModule } from "@nestjs/testing";
 import { ConflictException, NotFoundException } from "@nestjs/common";
 import { ReconciliationController } from "./reconciliation.controller";
 import { ReconciliationWorkerService } from "./reconciliation-worker.service";
+import { ReconciliationService } from "./reconciliation.service";
 import { BackfillService } from "./backfill.service";
 import { AutoMatchService } from "./auto-match.service";
 import { UnmatchedQueueRepository } from "./unmatched-queue.repository";

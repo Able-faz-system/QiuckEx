@@ -3,12 +3,15 @@ import {
   Controller,
   Get,
   Post,
+  Patch,
   Query,
   Param,
+  Headers,
   ConflictException,
   BadRequestException,
   ForbiddenException,
   NotFoundException,
+  ServiceUnavailableException,
 } from "@nestjs/common";
 import { Throttle } from "@nestjs/throttler";
 import {
@@ -20,6 +23,7 @@ import {
 } from "@nestjs/swagger";
 import {
   CreateUsernameDto,
+  ClaimUsernameDto,
   CreateUsernameResponseDto,
   ListUsernamesQueryDto,
   ListUsernamesResponseDto,
@@ -32,6 +36,10 @@ import {
   FeaturedUsernamesQueryDto,
   FeaturedUsernamesResponseDto,
   PublicProfileDto,
+  ProfileSettingsDto,
+  UpdateVisibilityDto,
+  AnnounceKeyRotationDto,
+  RevokeKeyRotationDto,
 } from "../dto";
 import { UsernamesService } from "./usernames.service";
 import { RateLimitTier } from "../auth/decorators/rate-limit-group.decorator";
@@ -40,6 +48,10 @@ import {
   UsernameLimitExceededError,
   UsernameValidationError,
   UsernameErrorCode,
+  UsernameClaimInvalidError,
+  KeyRotationDisabledError,
+  KeyRotationNotFoundError,
+  KeyRotationConflictError,
 } from "./errors";
 
 @ApiTags("usernames")
@@ -48,6 +60,50 @@ export class UsernamesController {
   constructor(
     private readonly usernamesService: UsernamesService,
   ) {}
+
+  @Post("claim")
+  @Throttle({ default: { limit: 10, ttl: 60000 } })
+  @ApiOperation({
+    summary: "Claim a username with an on-chain verified signature",
+    description:
+      "The signature must be <unix milliseconds>.<base64 signature> over " +
+      "QuickEx username claim\\n<normalized username>\\n<timestamp>.",
+  })
+  @ApiBody({ type: ClaimUsernameDto })
+  @ApiResponse({ status: 201, description: "Username claimed successfully" })
+  @ApiResponse({ status: 400, description: "Invalid claim signature" })
+  @ApiResponse({ status: 409, description: "Username already taken" })
+  async claimUsername(@Body() body: ClaimUsernameDto): Promise<CreateUsernameResponseDto> {
+    try {
+      await this.usernamesService.verifyAndCreateClaim(
+        body.username,
+        body.signature,
+        body.publicKey,
+      );
+    } catch (err) {
+      if (err instanceof UsernameConflictError) {
+        throw new ConflictException({ code: "USERNAME_CONFLICT", message: err.message });
+      }
+      if (err instanceof UsernameLimitExceededError) {
+        throw new ForbiddenException({ code: "USERNAME_LIMIT_EXCEEDED", message: err.message });
+      }
+      if (err instanceof UsernameClaimInvalidError) {
+        throw new BadRequestException({ code: UsernameErrorCode.CLAIM_INVALID, message: err.message });
+      }
+      if (err instanceof UsernameValidationError) {
+        throw new BadRequestException({ code: err.code, message: err.message, field: err.field });
+      }
+      throw err;
+    }
+
+    this.eventEmitter.emit("username.claimed", {
+      username: body.username,
+      publicKey: body.publicKey,
+      timestamp: new Date().toISOString(),
+    });
+
+    return { ok: true };
+  }
 
   @Post()
   @RateLimitTier("mutation")
@@ -148,6 +204,81 @@ export class UsernamesController {
     return { usernames };
   }
 
+  @Get("profile")
+  @ApiOperation({ summary: "Get editable profile settings for a wallet" })
+  @ApiResponse({ status: 200, description: "Profile settings owned by the wallet" })
+  async getProfileSettings(
+    @Query() query: ListUsernamesQueryDto,
+  ) {
+    const profiles = await this.usernamesService.getProfileSettings(query.publicKey);
+    return { profiles };
+  }
+
+  @Patch("profile")
+  @ApiOperation({ summary: "Save validated profile settings with conflict detection" })
+  @ApiBody({ type: ProfileSettingsDto })
+  @ApiResponse({ status: 200, description: "Profile settings saved" })
+  @ApiResponse({ status: 400, description: "Profile payload failed validation" })
+  @ApiResponse({ status: 403, description: "Profile is not owned by this wallet" })
+  @ApiResponse({ status: 409, description: "Profile changed since it was loaded" })
+  @ApiResponse({ status: 503, description: "A required dependency is unavailable" })
+  async updateProfileSettings(
+    @Body() body: ProfileSettingsDto,
+    @Headers("idempotency-key") idempotencyKey?: string,
+  ) {
+    let result: Awaited<ReturnType<UsernamesService["updateProfileSettings"]>>;
+    try {
+      result = await this.usernamesService.updateProfileSettings(
+        body,
+        idempotencyKey,
+      );
+    } catch (err) {
+      if (err instanceof UsernameValidationError) {
+        throw new BadRequestException({
+          code: "PROFILE_MALFORMED",
+          message: err.message,
+          field: err.field,
+        });
+      }
+      if (err instanceof UsernameConflictError) {
+        throw new ConflictException({
+          code: "PROFILE_CONFLICT",
+          message: err.message,
+        });
+      }
+      throw new ServiceUnavailableException({
+        code: "PROFILE_DEPENDENCY_FAILURE",
+        message: "Profile settings could not be saved due to a dependency failure",
+      });
+    }
+
+    if (result.status === "not_found") {
+      throw new ForbiddenException({
+        code: "PROFILE_NOT_OWNED",
+        message: "Profile not found for this wallet",
+      });
+    }
+    if (result.status === "conflict") {
+      throw new ConflictException({
+        code: "PROFILE_CONFLICT",
+        message: "Profile changed since it was loaded",
+      });
+    }
+    if (result.status === "malformed") {
+      throw new BadRequestException({
+        code: "PROFILE_MALFORMED",
+        message: "Profile payload failed validation",
+      });
+    }
+    if (result.status === "dependency_failure") {
+      throw new ServiceUnavailableException({
+        code: "PROFILE_DEPENDENCY_FAILURE",
+        message: "Profile settings could not be saved due to a dependency failure",
+      });
+    }
+    return { profile: result.profile };
+  }
+
   @Get("search")
   @RateLimitTier("search")
   @Throttle({ default: { limit: 20, ttl: 60000 } }) // 20 requests per minute
@@ -177,6 +308,14 @@ export class UsernamesController {
   @ApiResponse({
     status: 400,
     description: "Invalid search query",
+  })
+  @ApiResponse({
+    status: 429,
+    description: "Rate limit exceeded – retry after 60 seconds",
+  })
+  @ApiResponse({
+    status: 503,
+    description: "Search service temporarily unavailable",
   })
   async searchUsernames(
     @Query() query: SearchUsernamesQueryDto,
@@ -238,6 +377,14 @@ export class UsernamesController {
     status: 400,
     description: "Invalid time window parameter",
   })
+  @ApiResponse({
+    status: 429,
+    description: "Rate limit exceeded – retry after 60 seconds",
+  })
+  @ApiResponse({
+    status: 503,
+    description: "Trending service temporarily unavailable",
+  })
   async getTrendingCreators(
     @Query() query: TrendingCreatorsQueryDto,
   ): Promise<TrendingCreatorsResponseDto> {
@@ -296,6 +443,14 @@ export class UsernamesController {
     status: 400,
     description: "Invalid time window parameter",
   })
+  @ApiResponse({
+    status: 429,
+    description: "Rate limit exceeded – retry after 60 seconds",
+  })
+  @ApiResponse({
+    status: 503,
+    description: "Recently active service temporarily unavailable",
+  })
   async getRecentlyActive(
     @Query() query: RecentlyActiveQueryDto,
   ): Promise<RecentlyActiveResponseDto> {
@@ -344,6 +499,14 @@ export class UsernamesController {
     status: 200,
     description: "List of featured creator profiles sorted by featured rank",
     type: FeaturedUsernamesResponseDto,
+  })
+  @ApiResponse({
+    status: 429,
+    description: "Rate limit exceeded – retry after 60 seconds",
+  })
+  @ApiResponse({
+    status: 503,
+    description: "Featured service temporarily unavailable",
   })
   async getFeaturedCreators(
     @Query() query: FeaturedUsernamesQueryDto,
@@ -429,6 +592,9 @@ export class UsernamesController {
     }
   }
 
+  // NOTE: This catch-all route MUST remain the last @Get route declared in this
+  // controller. The discovery routes above (search, trending, recently-active,
+  // featured) would otherwise be shadowed by ":username".
   @Get(":username")
   @RateLimitTier("public-read")
   @ApiOperation({
@@ -445,6 +611,14 @@ export class UsernamesController {
   @ApiResponse({
     status: 404,
     description: "Username not found",
+  })
+  @ApiResponse({
+    status: 429,
+    description: "Rate limit exceeded – retry after 60 seconds",
+  })
+  @ApiResponse({
+    status: 503,
+    description: "Profile service temporarily unavailable",
   })
   async getProfile(
     @Param("username") username: string,

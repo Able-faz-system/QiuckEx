@@ -3,6 +3,7 @@ import * as Clipboard from "expo-clipboard";
 import React, { useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import {
+    AccessibilityInfo,
     ActivityIndicator,
     Alert,
     ScrollView,
@@ -53,11 +54,16 @@ export default function LinkGeneratorScreen() {
   const [recipientAssetCode, setRecipientAssetCode] = useState("USDC");
   const [verifiedAssets, setVerifiedAssets] = useState<VerifiedAsset[]>([]);
   const [assetsLoading, setAssetsLoading] = useState(true);
+  const [merchantAcceptedAssets, setMerchantAcceptedAssets] = useState<string[] | null>(null);
 
   const [loading, setLoading] = useState(false);
   const [canonicalData, setCanonicalData] = useState<string | null>(null);
 
   const [qrModalVisible, setQrModalVisible] = useState(false);
+  const generationGuardRef = useRef(createSubmissionGuard<string>());
+  const submissionScopeRef = useRef(
+    `mobile-${Math.random().toString(36).slice(2)}`,
+  );
 
   useEffect(() => {
     let cancelled = false;
@@ -85,6 +91,35 @@ export default function LinkGeneratorScreen() {
     };
   }, []);
 
+  useEffect(() => {
+    if (!StrKey.isValidEd25519PublicKey(form.destination)) {
+      setMerchantAcceptedAssets(null);
+      return;
+    }
+    let cancelled = false;
+    setMerchantAcceptedAssets(null);
+    setRecipientAssetCode("USDC");
+    const url = new URL(`${API_BASE_URL}/merchant/payment-preferences`);
+    url.searchParams.set("publicKey", form.destination);
+    void fetch(url.toString(), { cache: "no-store" })
+      .then(async (response) => {
+        if (!response.ok) return null;
+        return response.json();
+      })
+      .then((result) => {
+        const preferences = result?.preferences;
+        if (cancelled || !preferences || preferences.version < 1) return;
+        setMerchantAcceptedAssets(preferences.acceptedAssets);
+        setRecipientAssetCode(preferences.settlementAsset);
+      })
+      .catch(() => {
+        if (!cancelled) setMerchantAcceptedAssets(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [form.destination]);
+
   const isValidDestination = useMemo(() => {
     if (!form.destination) return false;
     return StrKey.isValidEd25519PublicKey(form.destination);
@@ -106,13 +141,40 @@ export default function LinkGeneratorScreen() {
 
   const { isConnected } = useNetworkStatus();
 
+  const submissionKey = useMemo(
+    () =>
+      createSubmissionKey(
+        {
+          amount: Number(form.amount),
+          asset: recipientAssetCode,
+          destination: form.destination,
+          memo: form.memo,
+          acceptedAssets: merchantAcceptedAssets ?? [],
+        },
+        submissionScopeRef.current,
+      ),
+    [form.amount, recipientAssetCode, form.destination, form.memo, merchantAcceptedAssets],
+  );
+
   const handleGenerate = async () => {
     if (isConnected === false) {
+      const message = "Offline mode: you cannot generate payment links while offline.";
+      AccessibilityInfo.announceForAccessibility(message);
       Alert.alert("Offline Mode", "You cannot generate payment links while offline.");
       return;
     }
     if (!isValidAmount || !isValidDestination) {
+      const message = "Invalid input: please check your amount and destination.";
+      AccessibilityInfo.announceForAccessibility(message);
       Alert.alert("Invalid Input", "Please check your amount and destination.");
+      return;
+    }
+
+    const attempt = generationGuardRef.current.begin(submissionKey);
+    if (attempt.status === "duplicate") return;
+    if (attempt.status === "replay") {
+      setCanonicalData(attempt.value);
+      AccessibilityInfo.announceForAccessibility("Payment link generated successfully");
       return;
     }
 
@@ -120,12 +182,16 @@ export default function LinkGeneratorScreen() {
     try {
       const res = await fetch(`${API_URL}/links/metadata`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          "Idempotency-Key": submissionKey,
+        },
         body: JSON.stringify({
           amount: Number(form.amount),
           asset: recipientAssetCode,
           destination: form.destination,
           memo: form.memo || undefined,
+          acceptedAssets: merchantAcceptedAssets ?? undefined,
         }),
       });
 
@@ -135,10 +201,15 @@ export default function LinkGeneratorScreen() {
       }
 
       const result = json as LinkMetadataSuccess;
-      if (result.success) {
-        setCanonicalData(result.data.canonical);
+      if (!result.success) {
+        throw new Error("Generation failed.");
       }
+      attempt.settle({ ok: true, value: result.data.canonical });
+      setCanonicalData(result.data.canonical);
+      AccessibilityInfo.announceForAccessibility("Payment link generated successfully");
     } catch (e: any) {
+      attempt.settle({ ok: false });
+      AccessibilityInfo.announceForAccessibility(`Error generating payment link: ${e.message}`);
       Alert.alert("Error", e.message);
     } finally {
       setLoading(false);
@@ -150,10 +221,12 @@ export default function LinkGeneratorScreen() {
       canonicalData ||
       `https://quickex.to/${form.destination}/${form.amount}?asset=${recipientAssetCode}${form.memo ? `&memo=${encodeURIComponent(form.memo)}` : ""}`;
     try {
+      AccessibilityInfo.announceForAccessibility("Opening share sheet for payment link");
       await Share.share({
         message: `Pay me via QuickEx:\n${url}`,
       });
     } catch (error: any) {
+      AccessibilityInfo.announceForAccessibility(`Error sharing payment link: ${error.message}`);
       Alert.alert("Error sharing", error.message);
     }
   };
@@ -163,6 +236,7 @@ export default function LinkGeneratorScreen() {
       canonicalData ||
       `https://quickex.to/${form.destination}/${form.amount}?asset=${recipientAssetCode}${form.memo ? `&memo=${encodeURIComponent(form.memo)}` : ""}`;
     await Clipboard.setStringAsync(url);
+    AccessibilityInfo.announceForAccessibility("Payment link copied to clipboard");
     Alert.alert("Copied", "Payment link copied to clipboard");
   };
 
@@ -194,6 +268,9 @@ export default function LinkGeneratorScreen() {
               keyboardType="numeric"
               value={form.amount}
               onChangeText={(val) => setForm({ ...form, amount: val })}
+              accessibilityLabel="Payment amount"
+              accessibilityHint="Enter the amount to request from the recipient"
+              allowFontScaling
             />
             {assetsLoading ? (
               <ActivityIndicator
@@ -218,6 +295,10 @@ export default function LinkGeneratorScreen() {
                       },
                     ]}
                     onPress={() => setRecipientAssetCode(a.code)}
+                    accessibilityRole="button"
+                    accessibilityLabel={recipientAssetCode === a.code ? `${a.code} asset selected` : `Select ${a.code} asset`}
+                    accessibilityHint={`Switches the payment asset to ${a.code}`}
+                    accessibilityState={{ selected: recipientAssetCode === a.code }}
                   >
                     <Text
                       style={[
@@ -253,6 +334,9 @@ export default function LinkGeneratorScreen() {
             onChangeText={(val) => setForm({ ...form, destination: val })}
             autoCapitalize="none"
             autoCorrect={false}
+            accessibilityLabel="Destination wallet address"
+            accessibilityHint="Enter the Stellar public key of the recipient"
+            allowFontScaling
           />
           {form.destination !== "" && !isValidDestination && (
             <Text style={[styles.errorText, { color: theme.status.error }]}>
@@ -275,6 +359,9 @@ export default function LinkGeneratorScreen() {
             placeholderTextColor={theme.inputPlaceholder}
             value={form.memo}
             onChangeText={(val) => setForm({ ...form, memo: val })}
+            accessibilityLabel="Memo"
+            accessibilityHint="Optional payment memo for the recipient"
+            allowFontScaling
           />
         </View>
 
@@ -286,6 +373,9 @@ export default function LinkGeneratorScreen() {
           ]}
           onPress={handleGenerate}
           disabled={loading || !isValidAmount || !isValidDestination}
+          accessibilityRole="button"
+          accessibilityLabel="Generate payment link"
+          accessibilityHint="Creates a shareable payment link for the entered amount and destination"
         >
           {loading ? (
             <ActivityIndicator color={theme.primaryForeground} />
@@ -319,6 +409,9 @@ export default function LinkGeneratorScreen() {
                   { backgroundColor: theme.status.success },
                 ]}
                 onPress={handleShare}
+                accessibilityRole="button"
+                accessibilityLabel="Share payment link"
+                accessibilityHint="Shares the generated payment link using an available app"
               >
                 <Text
                   style={[
@@ -336,6 +429,9 @@ export default function LinkGeneratorScreen() {
                   { backgroundColor: theme.chipBg },
                 ]}
                 onPress={handleCopy}
+                accessibilityRole="button"
+                accessibilityLabel="Copy payment link"
+                accessibilityHint="Copies the generated payment link to the clipboard"
               >
                 <Text
                   style={[
@@ -354,6 +450,9 @@ export default function LinkGeneratorScreen() {
                 { borderColor: theme.buttonSecondaryBorder },
               ]}
               onPress={() => setQrModalVisible(true)}
+              accessibilityRole="button"
+              accessibilityLabel="Preview QR code"
+              accessibilityHint="Opens the QR code preview for the generated payment link"
             >
               <Text
                 style={[

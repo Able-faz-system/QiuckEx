@@ -2,7 +2,34 @@
 //!
 //! See [`crate::storage`] for the storage schema and key layout.
 
-use soroban_sdk::{contracttype, Address, BytesN, Vec};
+use soroban_sdk::{contracttype, Address, BytesN, String, Vec};
+
+/// Maximum memo length (1024 bytes).
+pub const MAX_MEMO_LENGTH: u32 = 1024;
+
+/// Milestone tracking for partial payments.
+#[contracttype]
+#[derive(Clone)]
+pub struct Milestone {
+    /// Unique milestone identifier.
+    pub id: u32,
+    /// Description of the milestone.
+    pub description: String,
+    /// Amount required for this milestone.
+    pub amount: i128,
+    /// Whether this milestone has been completed.
+    pub completed: bool,
+}
+
+/// Memo attached to an escrow.
+#[contracttype]
+#[derive(Clone)]
+pub struct Memo {
+    /// The memo text (max 1024 bytes).
+    pub text: String,
+    /// Ledger timestamp when memo was set.
+    pub set_at: u64,
+}
 
 /// Escrow entry status.
 ///
@@ -26,6 +53,25 @@ pub enum EscrowStatus {
     Refunded,
     /// Funds are locked pending arbiter resolution.
     Disputed,
+}
+
+/// Read-only refund eligibility result returned by a contract view.
+#[contracttype]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RefundEligibilityReason {
+    Eligible,
+    CommitmentNotFound,
+    EscrowNotExpired,
+    AlreadySpent,
+    InvalidDisputeState,
+}
+
+/// Read-only refund eligibility result with a normalized boolean and reason.
+#[contracttype]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct RefundEligibility {
+    pub eligible: bool,
+    pub reason: RefundEligibilityReason,
 }
 
 /// Escrow entry structure.
@@ -70,6 +116,10 @@ pub struct EscrowEntry {
     /// opens, clamped to `arbiters.len()`; this field is the depositor's
     /// M-of-N declaration and the mode switch the dispute entrypoints gate on.
     pub arbiter_threshold: u32,
+    /// Optional memo attached to the escrow (max 1024 bytes).
+    pub memo: Option<String>,
+    /// Array of milestones for tracking partial payment progress.
+    pub milestones: Vec<Milestone>,
 }
 
 /// Privacy-aware view of an escrow entry.
@@ -113,6 +163,8 @@ pub struct PrivacyAwareEscrowView {
     pub expires_at: u64,
     /// Arbiter address for dispute resolution. `None` if not set.
     pub arbiter: Option<Address>,
+    /// Optional memo. `None` when privacy is enabled and caller is not the owner.
+    pub memo: Option<String>,
 }
 
 /// Arbiter vote on a disputed escrow.
@@ -189,10 +241,44 @@ pub struct StealthEscrowEntry {
 ///
 /// Stored under [`DataKey::FeeConfig`](crate::storage::DataKey::FeeConfig) in persistent storage.
 #[contracttype]
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct FeeConfig {
     /// Fee in basis points (1 = 0.01%, 100 = 1%, 10000 = 100%).
     pub fee_bps: u32,
+}
+
+/// Snapshot of the global and per-feature pause state.
+#[contracttype]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PauseStatus {
+    pub is_globally_paused: bool,
+    pub global_pause_reason: u32,
+    pub feature_pause_flags: u64,
+}
+
+/// A single fee collector rotation record for audit/history purposes.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FeeCollectorRotationEntry {
+    pub rotation_index: u32,
+    pub collector: Address,
+    pub previous_collector: Option<Address>,
+    pub rotated_at: u64,
+}
+
+/// Fee model for escrow TTL extensions.
+///
+/// A single extension is charged proportionally to the duration being added, with
+/// a floor/ceiling guard to keep the model predictable and bounded.
+#[contracttype]
+#[derive(Clone, Copy, Debug)]
+pub struct TtlExtensionFeeConfig {
+    /// Fee charged per second of requested extension duration.
+    pub fee_per_second: i128,
+    /// Minimum total fee for any extension request.
+    pub min_fee: i128,
+    /// Maximum total fee for a single extension request.
+    pub max_fee: i128,
 }
 
 /// Per-asset fee configuration (Fee Router v2 — Issue #305).
@@ -202,7 +288,7 @@ pub struct FeeConfig {
 /// that token only. A value of `fee_bps = 0` explicitly disables fees for that token even
 /// if the global config is non-zero.
 #[contracttype]
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PerAssetFeeConfig {
     /// Fee in basis points for this specific token. Overrides the global `FeeConfig`.
     /// Range: 0 (no fee) to 10000 (100%).
@@ -215,7 +301,7 @@ pub struct PerAssetFeeConfig {
 
 /// Oracle fee configuration for dynamic USD-based fee collection.
 #[contracttype]
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct OracleFeeConfig {
     /// External oracle contract address.
     pub oracle: Address,
@@ -330,11 +416,59 @@ pub enum HookFailureReason {
 #[repr(u32)]
 pub enum Role {
     /// Full administrative access, including role management and upgrades.
+    /// Admin also inherits [`Role::Operator`] permissions.
     Admin = 1,
     /// Operational access, such as toggling pause flags and fee config.
     Operator = 2,
-    /// Authorized to resolve disputes across escrows.
+    /// Authorized to resolve disputes across escrows. This is independent of
+    /// the Admin and Operator hierarchy.
     Arbiter = 3,
+}
+
+/// Configuration for on-chain M-of-N contract governance.
+#[contracttype]
+#[derive(Clone)]
+pub struct GovernanceConfig {
+    pub signers: Vec<Address>,
+    pub threshold: u32,
+    pub timelock_secs: u64,
+}
+
+/// Actions that can be authorized by a governance proposal.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum GovernanceAction {
+    SetAdmin(Address),
+    GrantRole(Address, Role),
+    RevokeRole(Address, Role),
+    SetPaused(bool, u32),
+    SetPauseFlags(u64, u64, u32, u32),
+    SetFeeConfig(FeeConfig),
+    SetPerAssetFee(Address, PerAssetFeeConfig),
+    SetOracleFeeConfig(OracleFeeConfig),
+    RecordOraclePrice(i128),
+    SetPlatformWallet(Address),
+    RotateFeeCollector(Address),
+    SetHookAllowed(Address, bool),
+    RegisterHook(Address),
+    UnregisterHook(Address),
+    SetUpgradeWindow(u64, u64),
+    RotateSigners(Vec<Address>, u32),
+    SetTimelock(u64),
+    Upgrade(BytesN<32>, u32),
+}
+
+/// Durable proposal state; approvals and cancellation votes are unique signer lists.
+#[contracttype]
+#[derive(Clone)]
+pub struct GovernanceProposal {
+    pub action: GovernanceAction,
+    pub proposer: Address,
+    pub approvals: Vec<Address>,
+    pub cancellation_votes: Vec<Address>,
+    pub execute_after: u64,
+    pub executed: bool,
+    pub canceled: bool,
 }
 
 /// Canonical pause reason codes.

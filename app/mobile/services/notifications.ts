@@ -144,7 +144,7 @@ export async function getNotifications(): Promise<Notification[]> {
     }
 
     const remote = await fetchInAppNotifications(session.publicKey);
-    const mapped = remote.map(mapInAppNotification);
+    const mapped = remote.data.map(mapInAppNotification);
     const merged = mergeNotificationReadState(cached, mapped);
     await saveNotifications(merged);
     return merged;

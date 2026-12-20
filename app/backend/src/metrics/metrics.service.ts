@@ -1,4 +1,4 @@
-import { Injectable, OnModuleInit } from "@nestjs/common";
+import { Injectable, Logger, OnModuleInit } from "@nestjs/common";
 import * as client from "prom-client";
 import {
   assertMetricLabelsBounded,
@@ -7,6 +7,7 @@ import {
 
 @Injectable()
 export class MetricsService implements OnModuleInit {
+  private readonly logger = new Logger(MetricsService.name);
   private register: client.Registry;
   private httpRequestDuration: client.Histogram<string>;
   private httpRequestTotal: client.Counter<string>;
@@ -15,6 +16,8 @@ export class MetricsService implements OnModuleInit {
   private ingestionLagSeconds: client.Gauge<string>;
   private webhookRetryTotal: client.Counter<string>;
   private webhookDeliveryDuration: client.Histogram<string>;
+  private webhookDeliverySuccessRate: client.Gauge<string>;
+  private webhookDlqSize: client.Gauge<string>;
   private externalCallDuration: client.Histogram<string>;
   private errorRate: client.Counter<string>;
   private sorobanRpcFailoverTotal: client.Counter<string>;
@@ -83,6 +86,18 @@ export class MetricsService implements OnModuleInit {
         help: "Duration of webhook delivery attempts in seconds",
         labelNames: ["event_type", "status"],
         buckets: [0.1, 0.5, 1, 2, 5, 10],
+      });
+
+      this.webhookDeliverySuccessRate = new client.Gauge({
+        name: "webhook_delivery_success_rate",
+        help: "Ratio (0-1) of successful webhook deliveries over total attempts",
+        labelNames: ["webhook_id"],
+      });
+
+      this.webhookDlqSize = new client.Gauge({
+        name: "webhook_dlq_size",
+        help: "Number of webhook deliveries currently in the dead-letter queue",
+        labelNames: ["webhook_id"],
       });
 
       this.externalCallDuration = new client.Histogram({
@@ -202,6 +217,8 @@ export class MetricsService implements OnModuleInit {
       this.register.registerMetric(this.ingestionLagSeconds);
       this.register.registerMetric(this.webhookRetryTotal);
       this.register.registerMetric(this.webhookDeliveryDuration);
+      this.register.registerMetric(this.webhookDeliverySuccessRate);
+      this.register.registerMetric(this.webhookDlqSize);
       this.register.registerMetric(this.externalCallDuration);
       this.register.registerMetric(this.errorRate);
       this.register.registerMetric(this.sorobanRpcFailoverTotal);
@@ -227,8 +244,8 @@ export class MetricsService implements OnModuleInit {
       this.assertAllMetricLabelsBounded();
 
       this.initialized = true;
-    } catch (error) {
-      console.error("Failed to initialize metrics:", error);
+    } catch {
+      this.logger.error("Failed to initialize metrics");
       this.initialized = false;
     }
   }
@@ -341,6 +358,24 @@ export class MetricsService implements OnModuleInit {
 
     try {
       this.webhookDeliveryDuration.labels(eventType, status).observe(duration);
+    } catch (error) {}
+  }
+
+  setWebhookDeliverySuccessRate(webhookId: string, rate: number) {
+    if (!this.initialized || !this.webhookDeliverySuccessRate) {
+      return;
+    }
+    try {
+      this.webhookDeliverySuccessRate.labels(webhookId).set(rate);
+    } catch (error) {}
+  }
+
+  setWebhookDlqSize(webhookId: string, size: number) {
+    if (!this.initialized || !this.webhookDlqSize) {
+      return;
+    }
+    try {
+      this.webhookDlqSize.labels(webhookId).set(size);
     } catch (error) {}
   }
 
@@ -520,3 +555,24 @@ export class MetricsService implements OnModuleInit {
     } catch (error) {}
   }
 }
+
+/** Bounded outcome codes for blue-green traffic switches (#562). */
+export const BLUE_GREEN_SWITCH_OUTCOMES = [
+  "success",
+  "switch_timeout",
+  "switch_malformed_response",
+  "switch_uncertain_result",
+  "switch_retry",
+  "switch_blocked_unready_target",
+] as const;
+
+export type BlueGreenSwitchOutcome =
+  (typeof BLUE_GREEN_SWITCH_OUTCOMES)[number];
+
+const SLO_STATUS_CODES: Record<string, number> = {
+  ok: 0,
+  insufficient_data: 1,
+  warning: 2,
+  critical: 3,
+};
+

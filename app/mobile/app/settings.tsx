@@ -19,6 +19,7 @@ import { useNotifications } from "../components/notifications/NotificationContex
 import OnboardingResetButton from "../components/onboarding/OnboardingResetButton";
 import { ThemeSelector } from "../components/ThemeSelector";
 import { useWallet } from "../hooks/useWallet";
+import { useSecurity } from "../hooks/use-security";
 import { clearLocalData } from "../services/local-data";
 import {
   SYNC_INTERVALS_MINUTES,
@@ -55,7 +56,14 @@ const FREQUENCY_OPTIONS: {
 export default function SettingsScreen() {
   const router = useRouter();
   const { theme } = useTheme();
-  const { disconnect } = useWallet();
+  const { disconnect, wallet } = useWallet();
+  const {
+    hasPinConfigured,
+    isBiometricAvailable,
+    setBiometricLockEnabled,
+    setSessionTimeoutMinutes,
+    settings: securitySettings,
+  } = useSecurity();
   const {
     backgroundSyncSettings,
     backgroundTaskAvailable,
@@ -110,6 +118,54 @@ export default function SettingsScreen() {
           Settings
         </Text>
 
+            <View
+              style={[
+            styles.card,
+            { backgroundColor: theme.surface, borderColor: theme.border },
+          ]}
+        >
+          <Text style={[styles.cardTitle, { color: theme.textPrimary }]}>Wallet</Text>
+          <Text style={[styles.walletStatus, { color: theme.textPrimary }]}>
+            {wallet.connected ? "Connected" : "No wallet connected"}
+          </Text>
+          <Text style={[styles.helper, { color: theme.textMuted }]}>
+            {wallet.publicKey
+              ? shortenAddress(wallet.publicKey)
+              : "Connect a wallet to send and receive payments."}
+          </Text>
+          <View style={styles.actionRow}>
+            <Link href="/wallet-connect" asChild>
+              <Pressable
+                accessibilityRole="button"
+                hitSlop={touchTargetHitSlop}
+                style={[
+                  styles.actionButton,
+                  touchTargetStyle,
+                  { backgroundColor: theme.buttonPrimaryBg },
+                ]}
+              >
+                <Text style={{ color: theme.buttonPrimaryText, fontWeight: "700" }}>
+                  {wallet.connected ? "Switch Wallet" : "Connect Wallet"}
+                </Text>
+              </Pressable>
+            </Link>
+            {wallet.connected ? (
+              <Pressable
+                accessibilityRole="button"
+                hitSlop={touchTargetHitSlop}
+                style={[
+                  styles.actionButton,
+                  touchTargetStyle,
+                  { borderColor: theme.status.error, borderWidth: 1 },
+                ]}
+                onPress={() => void disconnect()}
+              >
+                <Text style={{ color: theme.status.error, fontWeight: "700" }}>Disconnect</Text>
+              </Pressable>
+            ) : null}
+          </View>
+        </View>
+
         <ThemeSelector />
         <LocaleSwitcher />
 
@@ -139,6 +195,78 @@ export default function SettingsScreen() {
                 </Text>
               </View>
               <Text style={[styles.helper, { color: theme.textMuted }]} accessibilityElementsHidden={true} importantForAccessibility="no">→</Text>
+            </Pressable>
+          </Link>
+
+          <View style={[styles.row, styles.rowTouchable]}>
+            <View style={styles.rowCopy}>
+              <Text style={[styles.label, { color: theme.textPrimary }]}>Biometric Lock</Text>
+              <Text style={[styles.helper, { color: theme.textMuted }]}>
+                {isBiometricAvailable
+                  ? "Require device authentication when returning to the app."
+                  : "Biometric authentication is unavailable on this device."}
+              </Text>
+            </View>
+            <View style={touchTargetStyle}>
+              <Switch
+                accessibilityRole="switch"
+                hitSlop={touchTargetHitSlop}
+                value={securitySettings.biometricLockEnabled}
+                disabled={!isBiometricAvailable || !hasPinConfigured}
+                onValueChange={(value) => void setBiometricLockEnabled(value)}
+              />
+            </View>
+          </View>
+
+          <Text style={[styles.subheading, { color: theme.textPrimary }]}>Session timeout</Text>
+          <View style={styles.timeoutOptions}>
+            {[5, 15, 30].map((minutes) => {
+              const active = securitySettings.sessionTimeoutMinutes === minutes;
+              return (
+                <Pressable
+                  key={minutes}
+                  accessibilityRole="button"
+                  hitSlop={touchTargetHitSlop}
+                  onPress={() => void setSessionTimeoutMinutes(minutes)}
+                  style={[
+                    styles.timeoutOption,
+                    touchTargetStyle,
+                    { borderColor: active ? theme.primary : theme.border },
+                    active && { backgroundColor: theme.chipActiveBg },
+                  ]}
+                >
+                  <Text style={{ color: active ? theme.chipActiveText : theme.textSecondary }}>
+                    {minutes} min
+                  </Text>
+                </Pressable>
+              );
+            })}
+          </View>
+        </View>
+
+        <View
+          style={[
+            styles.card,
+            { backgroundColor: theme.surface, borderColor: theme.border },
+          ]}
+        >
+          <Text style={[styles.cardTitle, { color: theme.textPrimary }]}>Inbox</Text>
+          <Text style={[styles.helper, { color: theme.textMuted }]}>
+            Review payment, escrow, and system notifications.
+          </Text>
+          <Link href="/inbox" asChild>
+            <Pressable
+              accessibilityRole="button"
+              hitSlop={touchTargetHitSlop}
+              style={[
+                styles.actionButton,
+                touchTargetStyle,
+                { borderColor: theme.buttonSecondaryBorder, borderWidth: 1 },
+              ]}
+            >
+              <Text style={{ color: theme.textPrimary, fontWeight: "700" }}>
+                Open Notification Inbox
+              </Text>
             </Pressable>
           </Link>
         </View>
@@ -281,8 +409,11 @@ export default function SettingsScreen() {
               return (
                 <Pressable
                   key={option.value}
+                  accessibilityRole="button"
+                  hitSlop={touchTargetHitSlop}
                   style={[
                     styles.optionCard,
+                    touchTargetStyle,
                     {
                       borderColor: active
                         ? theme.buttonPrimaryBg
@@ -368,8 +499,11 @@ export default function SettingsScreen() {
                   : "No successful sync recorded yet."}
             </Text>
             <Pressable
+              accessibilityRole="button"
+              hitSlop={touchTargetHitSlop}
               style={[
                 styles.syncNowButton,
+                touchTargetStyle,
                 { backgroundColor: theme.buttonPrimaryBg },
               ]}
               onPress={() => {
@@ -437,8 +571,11 @@ export default function SettingsScreen() {
         <View style={styles.section}>
           <Text style={[styles.sectionTitle, { color: theme.textPrimary }]} accessibilityRole="header">Privacy & Data</Text>
           <Pressable
+            accessibilityRole="button"
+            hitSlop={touchTargetHitSlop}
             style={[
               styles.clearDataButton,
+              touchTargetStyle,
               {
                 backgroundColor: theme.surface,
                 borderColor: theme.status.error,
@@ -467,8 +604,11 @@ export default function SettingsScreen() {
             </Text>
             <Link href="/notification-debug" asChild>
               <Pressable
+                accessibilityRole="button"
+                hitSlop={touchTargetHitSlop}
                 style={[
                   styles.debugButton,
+                  touchTargetStyle,
                   { backgroundColor: theme.surface, borderColor: theme.border },
                 ]}
                 accessibilityLabel="Open Notification Simulator. Debug page to test notification rendering and delivery."
@@ -485,8 +625,11 @@ export default function SettingsScreen() {
             </Link>
             <Link href="/qa-smoke-checklist" asChild>
               <Pressable
+                accessibilityRole="button"
+                hitSlop={touchTargetHitSlop}
                 style={[
                   styles.debugButton,
+                  touchTargetStyle,
                   { backgroundColor: theme.surface, borderColor: theme.border },
                 ]}
                 accessibilityLabel="QA Smoke Checklist. Verification checklist for validating app features."
@@ -504,8 +647,11 @@ export default function SettingsScreen() {
             {APP_ENVIRONMENT !== "production" && (
               <Link href="/offline-queue-inspector" asChild>
                 <Pressable
+                  accessibilityRole="button"
+                  hitSlop={touchTargetHitSlop}
                   style={[
                     styles.debugButton,
+                    touchTargetStyle,
                     { backgroundColor: theme.surface, borderColor: theme.border },
                   ]}
                   accessibilityLabel="Offline Queue Inspector. Debug page to view pending offline operations."
@@ -528,6 +674,10 @@ export default function SettingsScreen() {
   );
 }
 
+function shortenAddress(address: string) {
+  return `${address.slice(0, 6)}...${address.slice(-4)}`;
+}
+
 const styles = StyleSheet.create({
   container: { flex: 1 },
   scrollView: { flex: 1 },
@@ -546,12 +696,32 @@ const styles = StyleSheet.create({
     fontSize: 18,
     fontWeight: "700",
   },
+  walletStatus: {
+    fontSize: 16,
+    fontWeight: "700",
+  },
+  actionRow: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    gap: 12,
+  },
+  actionButton: {
+    borderRadius: 10,
+    paddingVertical: 11,
+    paddingHorizontal: 14,
+  },
   row: {
     flexDirection: "row",
     justifyContent: "space-between",
     alignItems: "center",
     gap: 12,
     minHeight: 48,
+  },
+  // Ensures rows containing interactive controls keep a minimum height and
+  // vertical breathing room so actions do not overlap under zoom.
+  rowTouchable: {
+    minHeight: MIN_TOUCH_TARGET_SIZE,
+    paddingVertical: 6,
   },
   rowCopy: {
     flex: 1,
@@ -566,8 +736,19 @@ const styles = StyleSheet.create({
     fontSize: 15,
     fontWeight: "700",
   },
-  optionGroup: {
+  timeoutOptions: {
+    flexDirection: "row",
+    flexWrap: "wrap",
     gap: 10,
+  },
+  timeoutOption: {
+    borderWidth: 1,
+    borderRadius: 12,
+    paddingVertical: 9,
+    paddingHorizontal: 12,
+  },
+  optionGroup: {
+    gap: 12,
   },
   optionCard: {
     borderWidth: 1,

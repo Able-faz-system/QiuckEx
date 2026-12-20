@@ -128,6 +128,15 @@ describe("Payment Flow Integration", () => {
           provide: AuditService,
           useValue: { log: jest.fn().mockResolvedValue(undefined) },
         },
+        {
+          provide: MetricsService,
+          useValue: {
+            recordPaymentLinkExpired: jest.fn(),
+            recordRequestDuration: jest.fn(),
+            recordError: jest.fn(),
+            getRegistry: jest.fn(() => ({ getMetricsAsJSON: jest.fn() })),
+          },
+        },
       ],
     }).compile();
 

@@ -53,6 +53,23 @@
 //! - **Lazy migration**: Reads still fall back to the legacy [`DataKey::Escrow`] payload.
 //!   Any subsequent write rewrites the escrow into the compact layout and removes the
 //!   legacy record.
+//!
+//! ## Input Validation Contract
+//!
+//! Storage writers in this module (e.g. [`put_escrow`], [`put_stealth_escrow`],
+//! [`set_per_asset_fee`], [`set_platform_wallet`]) are **dumb persistence sinks**:
+//! they do not re-validate addresses or asset identifiers. Validation of
+//! contract addresses, asset identifiers, and their metadata is performed at the
+//! entry boundary (the public contract methods in `lib.rs` and the validation
+//! helpers in `crate::validation`) **before** any writer is invoked.
+//!
+//! Consequently:
+//! - Malformed addresses / asset identifiers must be rejected at the boundary
+//!   with a stable [`crate::errors::QuickexError`] variant.
+//! - Invalid inputs **never reach these writers**, so no storage write occurs for
+//!   them. Tests can assert this using [`assert_no_escrow_write`] and
+//!   [`assert_no_per_asset_fee_write`] (see below), which verify that the
+//!   relevant keys are absent after a rejected call.
 
 use soroban_sdk::{contracttype, Address, Bytes, BytesN, Env, Map, Vec};
 
@@ -224,6 +241,8 @@ pub const PRIVACY_ENABLED_KEY: &str = "privacy_enabled";
 
 pub const LEGACY_CONTRACT_VERSION: u32 = 0;
 pub const CURRENT_CONTRACT_VERSION: u32 = 1;
+pub const LEGACY_SCHEMA_VERSION: u32 = 0;
+pub const SCHEMA_VERSION: u32 = 1;
 
 pub const LEDGER_THRESHOLD: u32 = 17280; // ~1 day
 pub const SIX_MONTHS_IN_LEDGERS: u32 = 3110400; // ~185 days
@@ -304,6 +323,8 @@ pub enum DataKey {
     EscrowDispute(Bytes),
     /// Global escrow counter (singleton).
     EscrowCounter,
+    /// TTL extension fee config (singleton).
+    TtlExtensionFeeConfig,
     /// Current contract schema version (singleton).
     ContractVersion,
     /// Admin address (singleton).
@@ -365,6 +386,10 @@ pub enum DataKey {
     FeeCollectorIndex,
     /// Fee collector address at a given rotation index (Fee Router v2).
     FeeCollector(u32),
+    /// Timestamp of the last fee collector rotation for cooldown enforcement (singleton).
+    FeeCollectorLastRotation,
+    /// Rotation history entries (append-only Vec tracking all rotations).
+    FeeCollectorRotationHistory,
     /// Tracks arbiter votes for disputed escrows. Keyed by (commitment, arbiter).
     DisputeVote(Bytes, Address),
     /// Tracks whether a hook contract is on the allowlist.
@@ -417,7 +442,7 @@ impl CompactEscrowEntry {
         }
     }
 
-    fn into_public(self, dispute: EscrowDisputeConfig) -> EscrowEntry {
+    fn into_public(self, env: &Env, dispute: EscrowDisputeConfig) -> EscrowEntry {
         EscrowEntry {
             token: self.token,
             amount_due: self.amount_due,
@@ -429,6 +454,8 @@ impl CompactEscrowEntry {
             arbiter: dispute.arbiter,
             arbiters: dispute.arbiters,
             arbiter_threshold: dispute.arbiter_threshold,
+            memo: None,
+            milestones: Vec::new(env),
         }
     }
 }
@@ -553,10 +580,9 @@ pub fn is_emergency_mode(env: &Env) -> bool {
 /// Set the upgrade window: [start, end] in ledger seconds (epoch).
 /// - `start`: ledger timestamp when upgrades are allowed to begin. 0 = unset.
 /// - `end`: ledger timestamp after which upgrades are blocked. 0 = no upper bound.
-pub fn set_upgrade_window(env: &Env, start: u64, end: u64) {
+pub fn set_upgrade_window(env: &Env, start: u64, end: u64) -> Result<(), crate::errors::QuickexError> {
     if end != 0 && end <= start {
-        // Invalid window; silently ignore or could panic depending on caller behavior
-        return;
+        return Err(crate::errors::QuickexError::InvalidAmount);
     }
     env.storage()
         .persistent()
@@ -564,6 +590,7 @@ pub fn set_upgrade_window(env: &Env, start: u64, end: u64) {
     env.storage()
         .persistent()
         .set(&DataKey::UpgradeWindowEnd, &end);
+    Ok(())
 }
 
 /// Get the current upgrade window.
@@ -588,22 +615,149 @@ pub fn is_upgrade_window_active(env: &Env) -> bool {
         return false; // No window set
     }
     let now = env.ledger().timestamp();
-    now >= start && (end == 0 || now <= end)
+    now >= start && (end == 0 || now < end)
 }
 
 /// Set upgrade-in-progress flag.
 pub fn set_upgrade_in_progress(env: &Env, in_progress: bool) {
     env.storage()
-        .persistent()
+        .instance()
         .set(&DataKey::UpgradeInProgress, &in_progress);
+    env.storage()
+        .instance()
+        .extend_ttl(LEDGER_THRESHOLD, SIX_MONTHS_IN_LEDGERS);
 }
 
 /// Get upgrade-in-progress flag.
 pub fn is_upgrade_in_progress(env: &Env) -> bool {
-    env.storage()
+    if let Some(in_progress) = env
+        .storage()
+        .instance()
+        .get(&DataKey::UpgradeInProgress)
+    {
+        env.storage()
+            .instance()
+            .extend_ttl(LEDGER_THRESHOLD, SIX_MONTHS_IN_LEDGERS);
+        return in_progress;
+    }
+
+    let legacy_in_progress = env
+        .storage()
         .persistent()
         .get(&DataKey::UpgradeInProgress)
+        .unwrap_or(false);
+    if legacy_in_progress {
+        set_upgrade_in_progress(env, true);
+    }
+    legacy_in_progress
+}
+
+pub fn get_governance_config(env: &Env) -> Option<GovernanceConfig> {
+    if !governance_is_initialized(env) {
+        return None;
+    }
+    env.storage()
+        .instance()
+        .extend_ttl(LEDGER_THRESHOLD, SIX_MONTHS_IN_LEDGERS);
+    env.storage().instance().get(&DataKey::GovernanceConfig)
+}
+
+pub fn set_governance_config(env: &Env, config: &GovernanceConfig) {
+    env.storage().instance().set(&DataKey::GovernanceConfig, config);
+    env.storage().instance().set(&DataKey::GovernanceActivated, &true);
+    env.storage()
+        .instance()
+        .extend_ttl(LEDGER_THRESHOLD, SIX_MONTHS_IN_LEDGERS);
+}
+
+pub fn governance_is_initialized(env: &Env) -> bool {
+    let initialized = env.storage()
+        .instance()
+        .get(&DataKey::GovernanceActivated)
+        .unwrap_or(false);
+    if initialized {
+        env.storage()
+            .instance()
+            .extend_ttl(LEDGER_THRESHOLD, SIX_MONTHS_IN_LEDGERS);
+    }
+    initialized
+}
+
+pub fn governance_execution_in_progress(env: &Env) -> bool {
+    env.storage()
+        .instance()
+        .get(&DataKey::GovernanceExecution)
         .unwrap_or(false)
+}
+
+pub fn set_governance_execution(env: &Env, executing: bool) {
+    env.storage()
+        .instance()
+        .set(&DataKey::GovernanceExecution, &executing);
+    env.storage()
+        .instance()
+        .extend_ttl(LEDGER_THRESHOLD, SIX_MONTHS_IN_LEDGERS);
+}
+
+pub fn get_governance_proposal(env: &Env, proposal_id: u64) -> Option<GovernanceProposal> {
+    let key = DataKey::GovernanceProposal(proposal_id);
+    let proposal = env.storage().persistent().get(&key);
+    if proposal.is_some() {
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, LEDGER_THRESHOLD, SIX_MONTHS_IN_LEDGERS);
+    }
+    proposal
+}
+
+pub fn set_governance_proposal(env: &Env, proposal_id: u64, proposal: &GovernanceProposal) {
+    let key = DataKey::GovernanceProposal(proposal_id);
+    env.storage().persistent().set(&key, proposal);
+    env.storage()
+        .persistent()
+        .extend_ttl(&key, LEDGER_THRESHOLD, SIX_MONTHS_IN_LEDGERS);
+}
+
+pub fn next_governance_proposal_id(env: &Env) -> Option<u64> {
+    let current: u64 = env
+        .storage()
+        .instance()
+        .get(&DataKey::GovernanceProposalCounter)
+        .unwrap_or(0);
+    let next = current.checked_add(1)?;
+    env.storage().instance().set(&DataKey::GovernanceProposalCounter, &next);
+    env.storage()
+        .instance()
+        .extend_ttl(LEDGER_THRESHOLD, SIX_MONTHS_IN_LEDGERS);
+    Some(next)
+}
+
+pub fn set_pending_upgrade_version(env: &Env, version: u32) {
+    env.storage()
+        .instance()
+        .set(&DataKey::PendingUpgradeVersion, &version);
+    env.storage()
+        .instance()
+        .extend_ttl(LEDGER_THRESHOLD, SIX_MONTHS_IN_LEDGERS);
+}
+
+pub fn get_pending_upgrade_version(env: &Env) -> Option<u32> {
+    let version = env
+        .storage()
+        .instance()
+        .get(&DataKey::PendingUpgradeVersion);
+    if version.is_some() {
+        env.storage()
+            .instance()
+            .extend_ttl(LEDGER_THRESHOLD, SIX_MONTHS_IN_LEDGERS);
+    }
+    version
+}
+
+pub fn clear_pending_upgrade_version(env: &Env) {
+    env.storage()
+        .instance()
+        .remove(&DataKey::PendingUpgradeVersion);
 }
 
 // ─────────────────────────────────────────────────────────────────────────
@@ -641,10 +795,14 @@ pub fn assert_post_upgrade_invariants(env: &Env) -> Result<(), &'static str> {
         return Err("fee_bps exceeds maximum (10000)");
     }
 
-    // Invariant 2: Contract version must be set to CURRENT.
+    // Invariant 2: Contract and schema version must be set to CURRENT / SCHEMA_VERSION.
     let version = get_contract_version(env);
     if version != Some(CURRENT_CONTRACT_VERSION) {
         return Err("contract version not set to current after migration");
+    }
+    let schema_version = get_schema_version(env);
+    if schema_version != Some(SCHEMA_VERSION) {
+        return Err("schema version not set to current after migration");
     }
 
     // Invariant 3: Admin must be initialized.
@@ -725,6 +883,11 @@ pub fn assert_post_upgrade_invariants(env: &Env) -> Result<(), &'static str> {
 ///
 /// **Contract**: Overwrites any existing entry for the same commitment.
 /// The commitment should be the 32-byte `SHA256(owner || amount || salt)` hash.
+///
+/// **Validation**: This writer performs no address/asset validation. Callers
+/// MUST validate `entry.token`, `entry.owner`, and any arbiter addresses at the
+/// entry boundary before invoking this function. Invalid inputs never reach
+/// this writer, so no storage write occurs for them.
 pub fn put_escrow(env: &Env, commitment: &Bytes, entry: &EscrowEntry) {
     let compact_key = compact_escrow_key(commitment);
     let compact_entry = CompactEscrowEntry::from_public(entry);
@@ -761,7 +924,7 @@ pub fn get_escrow(env: &Env, commitment: &Bytes) -> Option<EscrowEntry> {
     if let Some(compact_entry) = compact_result {
         set_or_extend_ttl(env, &compact_key, RecordType::Escrow);
         let dispute = get_escrow_dispute_config(env, commitment);
-        return Some(compact_entry.into_public(dispute));
+        return Some(compact_entry.into_public(env, dispute));
     }
 
     let legacy_key = legacy_escrow_key(commitment);
@@ -782,6 +945,21 @@ pub fn has_escrow(env: &Env, commitment: &Bytes) -> bool {
             .storage()
             .persistent()
             .has(&legacy_escrow_key(commitment))
+}
+
+/// Migrate a legacy `DataKey::Escrow(commitment)` record to the compact v1
+/// schema (`DataKey::EscrowCore` + optional `DataKey::EscrowDispute`).
+///
+/// Idempotent: returns `true` when a legacy record was transformed, or `false`
+/// if the record was already migrated or does not exist.
+pub fn migrate_legacy_escrow_record(env: &Env, commitment: &Bytes) -> bool {
+    let legacy_key = legacy_escrow_key(commitment);
+    let legacy_entry: Option<EscrowEntry> = env.storage().persistent().get(&legacy_key);
+    if let Some(entry) = legacy_entry {
+        put_escrow(env, commitment, &entry);
+        return true;
+    }
+    false
 }
 
 /// Extend the TTL of whichever escrow representation is currently stored.
@@ -818,6 +996,63 @@ pub(crate) fn compact_escrow_storage_footprint_bytes(
     total as usize
 }
 
+// -----------------------------------------------------------------------------
+// Test-only storage assertions (Issue #624)
+// -----------------------------------------------------------------------------
+//
+// These helpers let negative tests verify that malformed address / asset
+// inputs are rejected at the entry boundary *before* any storage write occurs.
+// They are compiled only under `#[cfg(test)]` and never affect production code.
+
+/// Assert that no escrow record (compact, dispute, or legacy) exists for
+/// `commitment`. Used by negative tests to confirm that a rejected create
+/// request did not persist anything.
+#[cfg(test)]
+pub(crate) fn assert_no_escrow_write(env: &Env, commitment: &Bytes) {
+    assert!(
+        !env.storage()
+            .persistent()
+            .has(&compact_escrow_key(commitment)),
+        "unexpected EscrowCore write for rejected input"
+    );
+    assert!(
+        !env.storage()
+            .persistent()
+            .has(&escrow_dispute_key(commitment)),
+        "unexpected EscrowDispute write for rejected input"
+    );
+    assert!(
+        !env.storage()
+            .persistent()
+            .has(&legacy_escrow_key(commitment)),
+        "unexpected legacy Escrow write for rejected input"
+    );
+}
+
+/// Assert that no per-asset fee override exists for `token`. Used by negative
+/// tests to confirm that a malformed asset identifier was rejected before the
+/// fee router persisted anything.
+#[cfg(test)]
+pub(crate) fn assert_no_per_asset_fee_write(env: &Env, token: &Address) {
+    assert!(
+        !env.storage()
+            .persistent()
+            .has(&DataKey::PerAssetFee(token.clone())),
+        "unexpected PerAssetFee write for rejected asset input"
+    );
+}
+
+/// Assert that no stealth escrow record exists for `stealth_address`.
+#[cfg(test)]
+pub(crate) fn assert_no_stealth_escrow_write(env: &Env, stealth_address: &BytesN<32>) {
+    assert!(
+        !env.storage()
+            .persistent()
+            .has(&DataKey::StealthEscrow(stealth_address.clone())),
+        "unexpected StealthEscrow write for rejected input"
+    );
+}
+
 /// Get the next escrow counter value.
 ///
 /// **Contract**: Returns 0 if never set. Checked as a post-upgrade invariant
@@ -844,21 +1079,19 @@ pub fn increment_escrow_counter(env: &Env) -> u64 {
 }
 
 pub fn get_contract_version(env: &Env) -> Option<u32> {
-    env.storage().persistent().get(&DataKey::ContractVersion)
+    env.storage()
+        .persistent()
+        .get(&DataKey::ContractVersion)
+        .or_else(|| env.storage().persistent().get(&DataKey::SchemaVersion))
 }
 
 pub fn set_contract_version(env: &Env, version: u32) {
     env.storage()
         .persistent()
         .set(&DataKey::ContractVersion, &version);
-}
-
-/// Returns true only after a successful one-time contract initialization.
-pub fn is_initialized(env: &Env) -> bool {
     env.storage()
         .persistent()
-        .get(&DataKey::Initialized)
-        .unwrap_or(false)
+        .set(&DataKey::SchemaVersion, &version);
 }
 
 /// Mark contract as initialized.
@@ -1251,22 +1484,33 @@ pub fn set_hook_allowed(env: &Env, hook_contract: &Address, allowed: bool) {
     } else {
         env.storage().persistent().remove(&key);
     }
+    Ok(())
 }
 
-pub fn get_registered_hooks(env: &Env) -> Vec<Address> {
+/// Apply a schema version transition through the upgrade safety gate.
+///
+/// Reads the stored schema version, validates the transition with
+/// [`validate_schema_version_transition`], and only then persists the new
+/// version. On rejection the stored version is left untouched so a failed
+/// rehearsal cannot corrupt on-chain metadata.
+pub fn apply_schema_version_upgrade(env: &Env, target: u32) -> Result<(), &'static str> {
+    let current = get_schema_version(env);
+    validate_schema_version_transition(current, target)?;
+    set_schema_version(env, target);
+    Ok(())
+}
+
+pub fn get_schema_version(env: &Env) -> Option<u32> {
     env.storage()
         .persistent()
-        .get(&DataKey::HookRegistry)
-        .unwrap_or(Vec::new(env))
+        .get(&DataKey::SchemaVersion)
+        .or_else(|| env.storage().persistent().get(&DataKey::ContractVersion))
 }
 
-pub fn set_registered_hooks(env: &Env, hooks: &Vec<Address>) {
+pub fn set_schema_version(env: &Env, version: u32) {
     env.storage()
         .persistent()
-        .set(&DataKey::HookRegistry, hooks);
-}
-
-pub fn get_reentrancy_guard(env: &Env) -> bool {
+        .set(&DataKey::SchemaVersion, &version);
     env.storage()
         .persistent()
         .get(&DataKey::ReentrancyGuard)

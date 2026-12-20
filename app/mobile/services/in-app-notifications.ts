@@ -27,13 +27,39 @@ function unwrapList(payload: InAppListResponse | undefined): InAppNotificationDt
   if (Array.isArray((payload as { data?: unknown[] }).data)) {
     return ((payload as { data: InAppNotificationDto[] }).data) ?? [];
   }
-  return [];
+  const envelope = payload as Record<string, unknown>;
+  const pagination = envelope.pagination as
+    | Record<string, unknown>
+    | undefined;
+  if (
+    !Array.isArray(envelope.data) ||
+    !envelope.data.every(isNotification) ||
+    envelope.data.length > expectedLimit ||
+    !pagination ||
+    pagination.page !== expectedPage ||
+    pagination.limit !== expectedLimit ||
+    !Number.isInteger(pagination.total) ||
+    (pagination.total as number) < envelope.data.length ||
+    typeof pagination.has_more !== "boolean" ||
+    pagination.has_more !==
+      expectedPage * expectedLimit < (pagination.total as number)
+  ) {
+    throw malformedResponse();
+  }
+  return payload as InAppNotificationListResponse;
+}
+
+function malformedResponse(): InAppNotificationApiError {
+  return new InAppNotificationApiError(
+    "NOTIFICATION_RESPONSE_MALFORMED",
+    "The notification service returned an invalid response.",
+  );
 }
 
 export async function fetchInAppNotifications(
   publicKey: string,
   options: FetchInAppOptions = {},
-): Promise<InAppNotificationDto[]> {
+): Promise<InAppNotificationListResponse> {
   const { page = 1, limit = 50 } = options;
   const client = getClient();
   const { data, error, response } = await client.GET("/notifications/in-app", {

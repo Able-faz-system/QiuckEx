@@ -593,6 +593,7 @@ export default function Settings() {
             </div>
           )}
         </div>
+        <MerchantPaymentPreferencesPanel initialPublicKey={walletPublicKey} />
       </main>
 
       {/* MOBILE BOTTOM BAR */}

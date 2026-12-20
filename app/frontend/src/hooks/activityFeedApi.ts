@@ -16,6 +16,8 @@ export interface ActivityFeedItem {
   source: string;
   destination: string;
   timestamp: string; // raw ISO for sorting
+  fee?: string | null;
+  ledger?: number | null;
 }
 
 interface BackendTransactionItem {
@@ -74,8 +76,65 @@ function mapToActivityItem(item: BackendTransactionItem): ActivityFeedItem {
 
 export interface ActivityFeedResponse {
   items: ActivityFeedItem[];
+  nextCursor?: string;
   /** True when the backend returned no data or the request failed gracefully */
   degraded: boolean;
+  error?: string;
+}
+
+const CURSOR_STORAGE_PREFIX = "quickex.activityFeedCursor";
+
+function getActivityNetworkId(): string {
+  return process.env.NEXT_PUBLIC_STELLAR_NETWORK?.trim().toLowerCase() || "default";
+}
+
+function activityCursorStorageKey(publicKey: string, network: string): string {
+  return `${CURSOR_STORAGE_PREFIX}:${network}:${publicKey}`;
+}
+
+/**
+ * Persist the furthest-loaded activity feed cursor for the currently
+ * connected account + network, so returning to the dashboard can restore
+ * the feed instead of silently restarting from page one. Scoping the
+ * storage key by account+network means a cursor is only ever reused when
+ * both still match what was active when it was saved.
+ */
+export function saveActivityFeedCursor(cursor: string | undefined): void {
+  if (typeof window === "undefined") return;
+  try {
+    const key = activityCursorStorageKey(resolvePublicKey(), getActivityNetworkId());
+    if (!cursor) {
+      window.localStorage.removeItem(key);
+      return;
+    }
+    window.localStorage.setItem(key, cursor);
+  } catch {
+    // localStorage unavailable (private mode, quota, etc.) — safe to ignore.
+  }
+}
+
+/** Restore the last saved cursor for the currently connected account + network, if any. */
+export function loadActivityFeedCursor(): string | undefined {
+  if (typeof window === "undefined") return undefined;
+  try {
+    const key = activityCursorStorageKey(resolvePublicKey(), getActivityNetworkId());
+    return window.localStorage.getItem(key) ?? undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export function appendUniqueActivityItems(
+  existing: ActivityFeedItem[],
+  incoming: ActivityFeedItem[],
+): ActivityFeedItem[] {
+  const seen = new Set(existing.map((item) => item.id));
+  const uniqueIncoming = incoming.filter((item) => {
+    if (seen.has(item.id)) return false;
+    seen.add(item.id);
+    return true;
+  });
+  return [...existing, ...uniqueIncoming];
 }
 
 /**
@@ -84,6 +143,8 @@ export interface ActivityFeedResponse {
  */
 export async function fetchActivityFeed(
   limit = 20,
+  cursor?: string,
+  publicKey: string = resolvePublicKey(),
 ): Promise<ActivityFeedResponse> {
   const publicKey = resolvePublicKey();
   const client = createQuickexClient({ baseUrl: getQuickexApiBase() });
@@ -111,7 +172,10 @@ export async function fetchActivityFeed(
       degraded: false,
     };
   } catch (error) {
-    console.warn("Activity feed: backend unavailable, returning empty list:", error);
-    return { items: [], degraded: true };
+    return {
+      items: [],
+      degraded: true,
+      error: error instanceof Error ? error.message : "Activity feed is unavailable.",
+    };
   }
 }

@@ -2,6 +2,8 @@ import { Test, TestingModule } from "@nestjs/testing";
 import { PaymentsController } from "./payments.controller";
 import { PaymentsService } from "./payments.service";
 
+const WALLET = `G${"A".repeat(55)}`;
+
 describe("PaymentsController", () => {
   let controller: PaymentsController;
   let paymentsService: jest.Mocked<PaymentsService>;
@@ -39,7 +41,7 @@ describe("PaymentsController", () => {
           source: "GSOURCE1",
           destination: "GDEST1",
           status: "Success" as const,
-          pagingToken: "tok1",
+          pagingToken: "100",
         },
       ],
     };
@@ -64,7 +66,7 @@ describe("PaymentsController", () => {
     it("should pass undefined limit when not provided", async () => {
       paymentsService.getRecentPayments.mockResolvedValue({ items: [] });
 
-      await controller.recent({ address: "GDEST1" });
+      await controller.recent({ address: WALLET });
 
       expect(paymentsService.getRecentPayments).toHaveBeenCalledWith({
         address: "GDEST1",

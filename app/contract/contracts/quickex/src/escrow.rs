@@ -104,7 +104,10 @@ use crate::{
         count_dispute_votes, get_dispute_vote, get_escrow, get_escrow_id_mapping, has_dispute_vote,
         has_escrow, put_dispute_vote, put_escrow, put_escrow_id_mapping, remove_escrow,
     },
-    types::{DisputeVote, EscrowEntry, EscrowStatus, HookEventKind, Role},
+    types::{
+        DisputeVote, EscrowEntry, EscrowStatus, HookEventKind, RefundEligibility,
+        RefundEligibilityReason, Role,
+    },
 };
 
 // ---------------------------------------------------------------------------
@@ -317,10 +320,17 @@ pub(crate) fn deposit_item(
 /// - If `timeout_secs > 0`, the escrow expires `timeout_secs` seconds after creation.
 ///   Pass `0` for a non-expiring escrow.
 /// - Optionally sets an `arbiter` who can resolve disputes.
+/// - Optionally stores a memo (max 1024 bytes).
 ///
 /// # Errors
 /// - [`InvalidAmount`] – amount ≤ 0.
 /// - [`InvalidSalt`] – salt > 1024 bytes.
+/// - [`InvalidToken`] – `token` is not a valid contract address.
+/// - [`Overflow`] – arithmetic overflow while computing amounts.
+///
+/// # Atomicity
+/// The token transfer is performed before any storage write. If the transfer
+/// fails, no escrow entry, id mapping, or event is produced.
 #[allow(clippy::too_many_arguments)]
 pub fn deposit(
     env: &Env,
@@ -330,6 +340,7 @@ pub fn deposit(
     salt: Bytes,
     timeout_secs: u64,
     arbiter: Option<Address>,
+    memo: Option<soroban_sdk::String>,
     nonce_val: u64,
     valid_until: u64,
 ) -> Result<BytesN<32>, QuickexError> {
@@ -357,11 +368,17 @@ pub fn deposit(
 /// - Validates commitment uniqueness.
 /// - If `timeout_secs > 0`, the escrow expires after that many seconds.
 /// - Optionally sets an `arbiter` who can resolve disputes.
+/// - Optionally stores a memo (max 1024 bytes).
 ///
 /// # Errors
 /// - [`InvalidAmount`] – amount ≤ 0.
 /// - [`CommitmentAlreadyExists`] – commitment already in storage.
 /// - [`InvalidTimeout`] – timeout_secs would overflow u64 when added to now.
+/// - [`InvalidToken`] – `token` is not a valid contract address.
+///
+/// # Atomicity
+/// The token transfer is performed before any storage write. If the transfer
+/// fails, no escrow entry or event is produced.
 #[allow(clippy::too_many_arguments)]
 pub fn deposit_with_commitment(
     env: &Env,
@@ -371,6 +388,7 @@ pub fn deposit_with_commitment(
     commitment: BytesN<32>,
     timeout_secs: u64,
     arbiter: Option<Address>,
+    memo: Option<soroban_sdk::String>,
     nonce_val: u64,
     valid_until: u64,
 ) -> Result<(), QuickexError> {
@@ -410,6 +428,8 @@ pub fn deposit_with_commitment(
         arbiter,
         arbiters: Vec::new(env),
         arbiter_threshold: 0,
+        memo,
+        milestones: Vec::new(env),
     };
 
     commit_new_escrow(env, entry, &commitment, from, amount);
@@ -429,11 +449,18 @@ pub fn deposit_with_commitment(
 /// - If `timeout_secs > 0`, the escrow expires `timeout_secs` seconds after creation.
 ///   Pass `0` for a non-expiring escrow.
 /// - Optionally sets an `arbiter` who can resolve disputes.
+/// - Optionally stores a memo (max 1024 bytes).
+/// - Tracks milestones for partial payment progress.
 ///
 /// # Errors
 /// - [`InvalidAmount`] – initial_payment ≤ 0 or amount_due ≤ 0.
 /// - [`Overpayment`] – initial_payment exceeds amount_due.
 /// - [`InvalidSalt`] – salt > 1024 bytes.
+/// - [`InvalidToken`] – `token` is not a valid contract address.
+///
+/// # Atomicity
+/// The token transfer is performed before any storage write. If the transfer
+/// fails, no escrow entry or event is produced.
 #[allow(clippy::too_many_arguments)]
 pub fn deposit_partial(
     env: &Env,
@@ -444,6 +471,8 @@ pub fn deposit_partial(
     salt: Bytes,
     timeout_secs: u64,
     arbiter: Option<Address>,
+    memo: Option<soroban_sdk::String>,
+    milestones: Vec<crate::types::Milestone>,
     nonce_val: u64,
     valid_until: u64,
 ) -> Result<BytesN<32>, QuickexError> {
@@ -484,6 +513,8 @@ pub fn deposit_partial(
         arbiter,
         arbiters: Vec::new(env),
         arbiter_threshold: 0,
+        memo,
+        milestones,
     };
 
     commit_new_escrow(env, entry, &commitment, owner, initial_payment);
@@ -625,8 +656,10 @@ pub fn deposit_multi_sig(
 ///
 /// - Transfers `payment_amount` from `payer` to the contract.
 /// - Increments `amount_paid` by the payment amount.
+/// - Updates milestone completion status based on cumulative payment.
 /// - Rejects overpayment (payment_amount > remaining amount due).
 /// - Emits a `PartialPayment` event.
+/// - Emits `MilestoneCompleted` events for milestones that are now complete.
 /// - If payment completes the escrow (amount_paid == amount_due), emits `EscrowFinalized`.
 ///
 /// # Errors
@@ -635,6 +668,11 @@ pub fn deposit_multi_sig(
 /// - [`AlreadySpent`] – escrow already in a terminal state.
 /// - [`EscrowExpired`] – escrow has passed its expiry.
 /// - [`Overpayment`] – payment_amount exceeds the remaining amount due.
+/// - [`Overflow`] – arithmetic overflow while accumulating `amount_paid`.
+///
+/// # Atomicity
+/// The token transfer is performed before mutating `amount_paid` or emitting
+/// events. If the transfer fails, the escrow is left unchanged.
 pub fn partial_payment(
     env: &Env,
     commitment: BytesN<32>,
@@ -678,12 +716,36 @@ pub fn partial_payment(
         return Err(QuickexError::Overpayment);
     }
 
-    // Transfer payment to contract
+    // Checked arithmetic: reject overflow instead of wrapping.
+    let new_amount_paid = entry
+        .amount_paid
+        .checked_add(payment_amount)
+        .ok_or(QuickexError::Overflow)?;
+
+    // Transfer payment to contract (before mutating state for atomicity)
     let token_client = token::Client::new(env, &entry.token);
     token_client.transfer(&payer, env.current_contract_address(), &payment_amount);
 
     // Update amount_paid
-    entry.amount_paid = entry.amount_paid.saturating_add(payment_amount);
+    entry.amount_paid = new_amount_paid;
+
+    // Track milestone completion
+    let milestone_count = entry.milestones.len();
+    for idx in 0..milestone_count {
+        if let Some(mut milestone) = entry.milestones.get(idx) {
+            if !milestone.completed && entry.amount_paid >= milestone.amount {
+                milestone.completed = true;
+                entry.milestones.set(idx, milestone.clone());
+                events::publish_milestone_completed(
+                    env,
+                    commitment.clone(),
+                    milestone.id,
+                    milestone.amount,
+                    entry.amount_paid,
+                );
+            }
+        }
+    }
 
     // Check if escrow is now fully paid
     let is_fully_paid = entry.amount_paid >= entry.amount_due;
@@ -790,12 +852,15 @@ pub(crate) fn withdraw_item(
     let amount_paid = entry.amount_paid;
     let owner = entry.owner.clone();
 
+    // Atomicity: route the payout (which performs the token transfer) BEFORE
+    // mutating status. A failed transfer leaves the escrow `Pending` and emits
+    // no success event.
+    let (_payout_amount, fee_amount) =
+        fee_router::route_payout_price_aware(env, &token_ref, &to, amount_paid, None)?;
+
     let mut updated = entry;
     updated.status = EscrowStatus::Spent;
     put_escrow(env, &commitment_bytes, &updated);
-
-    let (_payout_amount, fee_amount) =
-        fee_router::route_payout_price_aware(env, &token_ref, &to, amount_paid, None)?;
 
     events::publish_escrow_withdrawn(
         env,
@@ -910,12 +975,14 @@ pub(crate) fn refund_item(
     let owner_ref = entry.owner.clone();
     let amount_paid = entry.amount_paid;
 
+    // Atomicity: transfer first so a failed transfer leaves status `Pending`
+    // and emits no refund event.
+    let token_client = token::Client::new(env, &token_ref);
+    token_client.transfer(&env.current_contract_address(), &owner_ref, &amount_paid);
+
     let mut updated = entry;
     updated.status = EscrowStatus::Refunded;
     put_escrow(env, &commitment_bytes, &updated);
-
-    let token_client = token::Client::new(env, &token_ref);
-    token_client.transfer(&env.current_contract_address(), &owner_ref, &amount_paid);
 
     events::publish_escrow_refunded(
         env,
@@ -997,6 +1064,10 @@ pub fn refund(
 ///   an escrow that has already been refunded — this call is not repeatable.
 /// - [`InvalidDisputeState`] – escrow is disputed, funds locked (INV-4).
 /// - [`EscrowNotExpired`] – expiry not set or not yet reached (INV-2).
+///
+/// # Atomicity
+/// The refund transfer is performed before the status is set to `Refunded`. If
+/// the transfer fails, the escrow remains `Pending` and no event is emitted.
 pub fn finalize_expired_escrow(env: &Env, commitment: BytesN<32>) -> Result<(), QuickexError> {
     let commitment_bytes: Bytes = commitment.clone().into();
     let entry: EscrowEntry =
@@ -1022,12 +1093,14 @@ pub fn finalize_expired_escrow(env: &Env, commitment: BytesN<32>) -> Result<(), 
     let amount_paid = entry.amount_paid;
     let expires_at = entry.expires_at;
 
+    // Atomicity: transfer first so a failed transfer leaves status `Pending`
+    // and emits no finalization event.
+    let token_client = token::Client::new(env, &token_ref);
+    token_client.transfer(&env.current_contract_address(), &owner_ref, &amount_paid);
+
     let mut updated = entry;
     updated.status = EscrowStatus::Refunded;
     put_escrow(env, &commitment_bytes, &updated);
-
-    let token_client = token::Client::new(env, &token_ref);
-    token_client.transfer(&env.current_contract_address(), &owner_ref, &amount_paid);
 
     events::publish_refund_finalized(
         env,
@@ -1051,25 +1124,42 @@ pub fn finalize_expired_escrow(env: &Env, commitment: BytesN<32>) -> Result<(), 
     Ok(())
 }
 
-/// Read-only check for whether an escrow is currently eligible for refund
-/// finalization, without submitting a state-changing transaction.
+/// Read-only refund eligibility view.
 ///
-/// Intended for dapps/keepers to poll before calling [`finalize_expired_escrow`],
-/// and for indexers reconstructing refund availability off-chain (though note
-/// [`events::publish_escrow_deposited`] already carries `expires_at`, so most
-/// indexers can compute this themselves from the original deposit event).
-///
-/// Returns `false` (rather than erroring) once the escrow has already left
-/// `Pending` — including after it has already been refunded — since it is no
-/// longer eligible, not because eligibility couldn't be computed.
-///
-/// # Errors
-/// - [`CommitmentNotFound`] – no escrow for the given commitment.
-pub fn is_refund_eligible(env: &Env, commitment: BytesN<32>) -> Result<bool, QuickexError> {
+/// Returns whether the escrow is eligible to be finalized and a normalized
+/// machine-readable reason without mutating state or emitting events.
+pub fn is_refund_eligible(env: &Env, commitment: BytesN<32>) -> RefundEligibility {
     let commitment_bytes: Bytes = commitment.into();
-    let entry: EscrowEntry =
-        get_escrow(env, &commitment_bytes).ok_or(QuickexError::CommitmentNotFound)?;
-    Ok(entry.status == EscrowStatus::Pending && is_expired(env, &entry))
+    let Some(entry) = get_escrow(env, &commitment_bytes) else {
+        return RefundEligibility {
+            eligible: false,
+            reason: RefundEligibilityReason::CommitmentNotFound,
+        };
+    };
+
+    if entry.status == EscrowStatus::Pending && is_expired(env, &entry) {
+        return RefundEligibility {
+            eligible: true,
+            reason: RefundEligibilityReason::Eligible,
+        };
+    }
+
+    let reason = match entry.status {
+        EscrowStatus::Disputed => RefundEligibilityReason::InvalidDisputeState,
+        EscrowStatus::Pending => RefundEligibilityReason::EscrowNotExpired,
+        _ => RefundEligibilityReason::AlreadySpent,
+    };
+
+    RefundEligibility {
+        eligible: false,
+        reason,
+    }
+}
+
+/// Alias for the read-only eligibility view; keepers and backends can call either
+/// name depending on their preferred API style.
+pub fn get_refund_eligibility(env: &Env, commitment: BytesN<32>) -> RefundEligibility {
+    is_refund_eligible(env, commitment)
 }
 
 // ---------------------------------------------------------------------------
@@ -1079,18 +1169,103 @@ pub fn is_refund_eligible(env: &Env, commitment: BytesN<32>) -> Result<bool, Qui
 /// Cleanup terminal escrow entries to reclaim storage deposits.
 ///
 /// Only escrows in `Spent` or `Refunded` status can be removed.
+/// Clean up a terminal escrow entry to reclaim storage.
+///
+/// Only escrows in `Spent` or `Refunded` status can be removed. This operation
+/// reclaims the storage deposit that was reserved for the escrow entry.
+///
+/// # Storage Deposit Refund
+///
+/// When an escrow is cleaned up, Soroban's ledger automatically handles the storage
+/// deposit refund to the contract account. The contract does not need to manually
+/// transfer funds; the refund is applied at the ledger level during `remove_escrow`.
+///
+/// # Gas Cost
+///
+/// Cleanup cost: ~1,000-2,000 stroops (varies with ledger state).
+/// - Storage read: 100 stroops
+/// - Storage removal: 500-1,000 stroops (ledger-dependent)
+/// - Event emission: 200-300 stroops
+///
+/// # Arguments
+/// * `env` - The contract environment
+/// * `commitment` - 32-byte commitment hash identifying the escrow
+///
+/// # Errors
+/// * `CommitmentNotFound` - No escrow exists for the commitment
+/// * `InvalidDisputeState` - Escrow is not in a terminal state (Spent/Refunded)
+///
+/// # Events
+/// Emits `EscrowCleaned` event with commitment and cleaned status.
 pub fn cleanup_escrow(env: &Env, commitment: BytesN<32>) -> Result<(), QuickexError> {
-    let commitment_bytes: Bytes = commitment.into();
+    let commitment_bytes: Bytes = commitment.clone().into();
     let entry: EscrowEntry =
         get_escrow(env, &commitment_bytes).ok_or(QuickexError::CommitmentNotFound)?;
 
     match entry.status {
         EscrowStatus::Spent | EscrowStatus::Refunded => {
+            let status = entry.status;
             remove_escrow(env, &commitment_bytes);
+            events::publish_escrow_cleaned(env, commitment, status);
             Ok(())
         }
-        _ => Err(QuickexError::AlreadySpent), // Reuse error or add a more specific one if needed
+        EscrowStatus::Pending | EscrowStatus::Disputed | EscrowStatus::Expired => {
+            Err(QuickexError::InvalidDisputeState)
+        }
     }
+}
+
+/// Batch cleanup multiple terminal escrow entries in a single call.
+///
+/// Attempts to clean up each commitment in the vector. Non-terminal escrows are
+/// skipped and do not cause the entire operation to fail. Returns the count of
+/// successfully cleaned escrows.
+///
+/// # Gas Cost
+///
+/// Approximately 1,000-2,000 stroops per escrow cleaned, plus 200 stroops overhead.
+/// Calling `cleanup_escrow_batch(&[c1, c2, c3])` costs roughly 3X the cost of a single
+/// cleanup plus overhead.
+///
+/// # Arguments
+/// * `env` - The contract environment
+/// * `commitments` - Vector of commitment hashes to clean up
+///
+/// # Returns
+/// Number of escrows successfully cleaned up.
+///
+/// # Errors
+/// - [`InvalidAmount`] – batch exceeds the maximum size.
+/// - [`Overflow`] – arithmetic overflow while counting cleaned escrows.
+///
+/// # Events
+/// Emits `EscrowCleaned` event for each successfully cleaned escrow.
+pub fn cleanup_escrow_batch(env: &Env, commitments: Vec<BytesN<32>>) -> Result<u32, QuickexError> {
+    const MAX_CLEANUP_BATCH_SIZE: u32 = 20;
+
+    if commitments.len() > MAX_CLEANUP_BATCH_SIZE {
+        return Err(QuickexError::InvalidAmount);
+    }
+
+    let mut cleaned_count = 0u32;
+
+    for commitment in commitments.iter() {
+        let commitment_bytes: Bytes = commitment.clone().into();
+
+        // Try to get the escrow; skip if not found
+        if let Some(entry) = get_escrow(env, &commitment_bytes) {
+            // Only clean if in terminal state
+            if matches!(entry.status, EscrowStatus::Spent | EscrowStatus::Refunded) {
+                remove_escrow(env, &commitment_bytes);
+                events::publish_escrow_cleaned(env, commitment.clone(), entry.status);
+                cleaned_count = cleaned_count
+                    .checked_add(1)
+                    .ok_or(QuickexError::Overflow)?;
+            }
+        }
+    }
+
+    Ok(cleaned_count)
 }
 
 // ---------------------------------------------------------------------------
@@ -1253,10 +1428,8 @@ pub fn resolve_dispute(
         (EscrowStatus::Spent, recipient)
     };
 
-    let mut updated = entry.clone();
-    updated.status = final_status;
-    put_escrow(env, &commitment_bytes, &updated);
-
+    // Atomicity: perform the transfer BEFORE mutating status so a failed
+    // transfer leaves the escrow `Disputed` and emits no success event.
     let fee_amount = if final_status == EscrowStatus::Spent {
         let (_payout_amount, fee) = fee_router::route_payout_price_aware(
             env,
@@ -1276,6 +1449,10 @@ pub fn resolve_dispute(
         );
         0
     };
+
+    let mut updated = entry.clone();
+    updated.status = final_status;
+    put_escrow(env, &commitment_bytes, &updated);
 
     if resolve_for_owner {
         events::publish_escrow_refunded(
@@ -1604,10 +1781,8 @@ pub fn resolve_dispute_multi_sig(
         (EscrowStatus::Spent, recipient)
     };
 
-    let mut updated = entry.clone();
-    updated.status = final_status;
-    put_escrow(env, &commitment_bytes, &updated);
-
+    // Atomicity: perform the transfer BEFORE mutating status so a failed
+    // transfer leaves the escrow `Disputed` and emits no success event.
     let fee_amount = if final_status == EscrowStatus::Spent {
         // Issue #1005: the arbiter share is split across the arbiters whose
         // fresh votes decided the outcome, not across whoever submitted this
@@ -1629,6 +1804,10 @@ pub fn resolve_dispute_multi_sig(
         );
         0
     };
+
+    let mut updated = entry.clone();
+    updated.status = final_status;
+    put_escrow(env, &commitment_bytes, &updated);
 
     // Emit dispute resolved event
     events::publish_dispute_resolved(

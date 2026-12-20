@@ -1,28 +1,48 @@
-# QuickEx Backend (NestJS)
+# Backend
 
-A NestJS-based backend API for the QuickEx Stellar exchange platform.
+## Health and readiness
 
-## Setup
+The backend exposes two distinct probes so that traffic routing can react to
+dependency state without taking a live process out of rotation prematurely.
 
-### 1. Install dependencies
+- **Liveness** (`/health/live`): reports whether the process itself is running.
+  It stays available (HTTP 200) during dependency outages, including a Supabase
+  outage, so orchestrators do not restart a healthy process.
+- **Readiness** (`/health/ready`): reports whether the process can serve traffic.
+  It reflects the state of critical dependencies. When Supabase (the critical
+  persistence dependency) is unavailable, readiness reports `degraded` and
+  returns a non-ready status so traffic is not routed to the instance until the
+  dependency recovers.
 
-From the repository root:
+- **Committed state only.** Events are emitted only after the corresponding
+  state transition has been committed. No event is emitted for a state change
+  that is later rolled back.
+- **Stable ordering.** For a given operation, events are emitted in a fixed,
+  documented order. The lifecycle sequence is deterministic across runs and
+  environments.
+- **No partial sequences on failure.** If any step of a multi-step operation
+  fails, the operation emits no partial lifecycle sequence. Either the full
+  ordered sequence is emitted for the committed state, or nothing is emitted.
 
-```bash
-pnpm install
-```
+### Ordering reference
 
-### 2. Configure environment variables
+| Operation | Emitted events (in order) |
+|-----------|---------------------------|
+| Fund      | `EscrowFunded`            |
+| Release   | `EscrowReleased`          |
+| Refund    | `EscrowRefunded`          |
+| Cancel    | `EscrowCancelled`         |
 
-Copy the example environment file and fill in the required values:
+When an operation performs multiple state updates, the emitted events follow
+the order above and each payload reflects the committed post-transition state.
 
-```bash
-cp .env.example .env
-```
+### Testing
 
-**Required environment variables must be configured before the server will start.**
+Focused automated coverage asserts event order and payload consistency for
+multi-step operations, including the failure case where a mid-operation error
+must produce no partial lifecycle sequence.
 
-### Environment Variables
+## Contract budget regression
 
 | Variable           | Required | Default       | Description                                           |
 | ------------------ | -------- | ------------- | ----------------------------------------------------- |
@@ -35,23 +55,22 @@ cp .env.example .env
 | `HORIZON_REQUEST_TIMEOUT_MS` | No | `10000` | Timeout (ms) for outbound Horizon requests issued by the SDK-backed HorizonService; min 1000 |
 | `SCAM_ALERTS_FETCH_TIMEOUT_MS` | No | `3000` | Timeout (ms) for each external scam-alerts blocklist fetch; min 100 |
 
-#### Getting Supabase credentials
+- **Reproducible.** Budget tests use fixed worst-case fixtures and a
+  deterministic measurement harness, so results are stable across runs and
+  environments.
+- **Enforced in contract CI.** The budget job runs on every contract change and
+  fails when any measured path exceeds its threshold.
+- **Explicit review for threshold changes.** Raising a threshold requires an
+  explicit review note explaining why the new bound is acceptable; silent
+  threshold bumps are rejected.
 
-1. Go to your [Supabase Dashboard](https://supabase.com/dashboard)
-2. Select your project (or create a new one)
-3. Navigate to **Project Settings** > **API**
-4. Copy the **Project URL** → `SUPABASE_URL`
-5. Copy the **anon/public** key → `SUPABASE_ANON_KEY`
+### Testing
 
-#### Example `.env` file
+Focused automated coverage includes the boundary case where a worst-case input
+sits exactly at the declared limit (must pass) and the failure case where a
+path exceeds its threshold (must fail the job).
 
-```env
-PORT=4000
-NODE_ENV=development
-NETWORK=testnet
-SUPABASE_URL=https://your-project-id.supabase.co
-SUPABASE_ANON_KEY=eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9...
-```
+## Documentation
 
 ### Environment Validation
 
@@ -61,6 +80,14 @@ The backend validates all environment variables at startup using a Joi schema. I
 2. Exit with a non-zero exit code
 
 **Note:** For security, actual secret values are never logged—only the key names.
+
+## Reconciliation cursor
+
+Reconciliation runs over large ledger intervals are processed in bounded batches so a single job cannot exceed request time or memory limits.
+
+- Each job processes at most `RECONCILIATION_BATCH_SIZE` ledgers (default `1000`). The value is validated and clamped to a safe range (`1`–`10000`); out-of-range values are clamped rather than rejected.
+- A resumable cursor (`lastProcessedLedger`) is persisted with the run metadata after each batch. Restarting a run resumes from the ledger immediately after the cursor, so ledgers are neither skipped nor double-counted.
+- Progress is observable via the run metadata (`lastProcessedLedger`, `processedCount`, `completed`), which is updated as each batch completes.
 
 ## Stellar configuration
 
@@ -109,6 +136,50 @@ Example issued asset:
 }
 ```
 
+## Database Migrations
+
+Production migrations are serialized with a database-backed lock so two concurrent release runs cannot apply the same migration set at the same time.
+
+### How the lock works
+
+- Before applying migrations, the migration runner acquires a PostgreSQL advisory lock (`pg_try_advisory_lock`) on a fixed key derived from the migration namespace.
+- If the lock is already held by another session, the runner exits with a non-zero status and a clear message instead of applying migrations. Re-run the release after the in-flight migration finishes.
+- The lock is released in a `finally` block (`pg_advisory_unlock`) so a failed migration does not leave the lock held by the runner's own session.
+- Session-level advisory locks are automatically released when the holding connection closes, so a crashed runner does not permanently block future releases.
+
+### Detecting a stale lock
+
+If a release reports that the migration lock is held but no migration appears to be running, inspect the lock holders:
+
+```sql
+SELECT l.pid, a.usename, a.application_name, a.client_addr, a.state, a.query_start
+FROM pg_locks l
+JOIN pg_stat_activity a ON a.pid = l.pid
+WHERE l.locktype = 'advisory'
+  AND l.objid = :migration_lock_key;
+```
+
+A holder is stale when its `state` is `idle`/`idle in transaction` with no active migration, or when the backend PID no longer corresponds to a running release job.
+
+### Safe recovery procedure
+
+1. Confirm no migration is actually in progress (check `pg_stat_activity` for the holder PID and the release pipeline status).
+2. Terminate the stale backend session, which releases its advisory locks:
+
+   ```sql
+   SELECT pg_terminate_backend(:stale_pid);
+   ```
+
+3. If the lock is held by a session you control and you want to release it without terminating the connection, run the matching unlock on that same session:
+
+   ```sql
+   SELECT pg_advisory_unlock(:migration_lock_key);
+   ```
+
+4. Re-run the release. The runner will acquire the lock and apply any pending migrations.
+
+**Never** drop or truncate migration tracking tables to clear a lock; the lock is advisory and is not stored in application tables.
+
 ## Scripts
 
 Run from repo root using TurboRepo filters:
@@ -141,6 +212,16 @@ When the server is running, navigate to `/docs` to see:
 - Response schemas and status codes
 - Example payloads
 
+## Metrics
+
+The backend exposes Prometheus metrics via `prom-client` at `GET /metrics` (default port `4000`).
+
+```bash
+curl localhost:4000/metrics
+```
+
+For the full metric reference — names, types, labels, descriptions, example PromQL queries, and recommended P0/P1 alert thresholds — see [`docs/METRICS-REFERENCE.md`](../../docs/METRICS-REFERENCE.md).
+
 ## Endpoints
 
 ### Health and Readiness (Ops Visibility)
@@ -164,204 +245,4 @@ The API provides two endpoints for monitoring, following standard probe semantic
 
 | Method | Path        | Description              | Request / Query                 | Response                    |
 | ------ | ----------- | ------------------------ | ------------------------------- | --------------------------- |
-| POST   | `/username` | Create a new username    | Body: `{ "username", "publicKey" }` | `{ "ok": true }` or 409/403 |
-| GET    | `/username` | List usernames for wallet| Query: `?publicKey=G...`         | `{ "usernames": [...] }`     |
-
-**Username rules (enforced server-side):**
-- **Length:** 3–32 characters (inclusive).
-- **Characters:** Lowercase letters (`a-z`), digits (`0-9`), underscore (`_`) only. Pattern: `^[a-z0-9_]+$`.
-- **Uniqueness:** One username per value (normalized to lowercase). Duplicate creation returns **409 Conflict** with code `USERNAME_CONFLICT`.
-- **Per-wallet limit (optional):** Set `MAX_USERNAMES_PER_WALLET` to cap usernames per Stellar public key; exceeding returns **403 Forbidden** with code `USERNAME_LIMIT_EXCEEDED`.
-- **Race conditions:** Uniqueness is enforced by a database unique constraint so concurrent creates are safe.
-
-### Payment Links
-
-| Method | Path                | Description                      | Request Body                | Response                  |
-| ------ | ------------------- | -------------------------------- | --------------------------- | ------------------------- |
-| POST   | `/links/metadata`   | Generate canonical link metadata | See below                   | See below                 |
-
-#### Generate Canonical Link Metadata
-
-**Endpoint:** `POST /links/metadata`
-
-Validates payment link parameters and generates canonical metadata for frontend consumption.
-
-**Request Body:**
-```json
-{
-  "amount": 50.5,
-  "memo": "Payment for service",
-  "memoType": "text",
-  "asset": "XLM",
-  "privacy": false,
-  "expirationDays": 30
-}
-```
-
-**Response:**
-```json
-{
-  "success": true,
-  "data": {
-    "amount": "50.5000000",
-    "memo": "Payment for service",
-    "memoType": "text",
-    "asset": "XLM",
-    "privacy": false,
-    "expiresAt": "2026-02-24T12:00:00.000Z",
-    "canonical": "amount=50.5000000&asset=XLM&memo=Payment%20for%20service",
-    "metadata": {
-      "normalized": false
-    }
-  }
-}
-```
-
-**Validation Rules:**
-- `amount`: Must be between 0.0000001 and 1,000,000
-- `memo`: Maximum 28 characters, sanitized for security
-- `asset`: Must be whitelisted (XLM, USDC, AQUA, yXLM)
-- `expirationDays`: Between 1 and 365 days
-
-**Error Codes:**
-- `INVALID_AMOUNT` - Amount is invalid or out of range
-- `MEMO_TOO_LONG` - Memo exceeds 28 characters
-- `ASSET_NOT_WHITELISTED` - Asset not supported
-- `INVALID_EXPIRATION` - Expiration days out of range
-
-**Example cURL:**
-```bash
-curl -X POST http://localhost:4000/links/metadata \
-  -H "Content-Type: application/json" \
-  -d '{
-    "amount": 100,
-    "memo": "Invoice #12345",
-    "asset": "XLM"
-  }'
-```
-
-## Local Development
-
-### Start the development server
-
-To run the backend locally:
-
-```bash
-pnpm turbo run dev --filter=@quickex/backend
-```
-
-The server will start on the configured port (default: `4000`).
-
-### Verify the server is running
-
-```bash
-# Liveness check
-curl http://localhost:4000/health
-# Response: {"status":"ok","version":"0.1.0","uptime":123}
-
-# Readiness check
-curl http://localhost:4000/ready
-# Response: {"ready":true,"checks":[{"name":"supabase","status":"up","latency":"12ms"},...]}
-```
-
-### View API documentation
-
-Open `http://localhost:4000/docs` in your browser.
-
-## Architecture
-
-```
-src/
-├── main.ts                 # Application entry point, Swagger setup
-├── app.module.ts           # Root module
-├── config/                 # Configuration module
-│   ├── env.schema.ts       # Joi validation schema
-│   ├── app-config.service.ts # Typed config accessors
-│   └── config.module.ts    # Config module setup
-├── health/                 # Health check module
-│   ├── health.controller.ts
-│   └── health-response.dto.ts
-├── usernames/              # Username management (quickex.to/yourname)
-│   ├── usernames.controller.ts
-│   ├── usernames.service.ts
-│   ├── constants.ts        # Username rules (length, pattern, limits)
-│   └── errors/             # Conflict, limit-exceeded, validation errors
-└── supabase/               # Supabase integration
-    ├── supabase.service.ts
-    └── supabase.module.ts
-```
-
-## Testing
-
-```bash
-pnpm turbo run test --filter=@quickex/backend
-```
-
-Tests include:
-- Environment schema validation tests (`env.schema.spec.ts`)
-- Integration tests for endpoints (`app.spec.ts`)
-
-## Notifications
-
-The backend includes a comprehensive notification engine that supports multiple channels:
-
-### Supported Channels
-
-- **Email** - via SendGrid
-- **Push Notifications** - via Expo Push (for mobile app)
-- **Webhooks** - for custom integrations
-- **Telegram** - real-time bot notifications ✨
-
-### Telegram Bot Integration
-
-QuickEx supports real-time notifications via Telegram! Users can link their Telegram accounts to receive instant alerts for payments, escrow events, and more.
-
-#### Quick Setup
-
-1. **Create a Telegram Bot**: Use [@BotFather](https://t.me/BotFather) to create a bot and get a token
-2. **Configure environment**: Add `TELEGRAM_BOT_TOKEN=your-token-here` to `.env`
-3. **Install dependencies**: `npm install telegraf`
-4. **Run migrations**: Apply the database migration for Telegram tables
-5. **Restart the server**: The bot will start automatically
-
-For complete setup instructions, user guide, and API documentation, see:
-- **[Telegram Bot Guide](docs/TELEGRAM-BOT-GUIDE.md)** - Complete setup and usage guide
-
-#### User Commands
-
-Users interact with the bot using Telegram commands:
-- `/start` - Link their QuickEx account
-- `/status` - Check linkage status
-- `/settings` - Configure notification preferences
-- `/min <amount>` - Set minimum amount threshold (in XLM)
-- `/enable` / `/disable` - Toggle notifications
-- `/unlink` - Disconnect account
-
-#### API Endpoints
-
-Programmatic access is available via REST API:
-- `GET /telegram/status/:telegramId` - Check linkage status
-- `POST /telegram/verify/:telegramId` - Verify account with code
-- `PUT /telegram/settings/:telegramId` - Update settings
-- `DELETE /telegram/link/:telegramId` - Unlink account
-
-### Event Types
-
-Notifications are triggered for:
-- 💰 Payment received
-- 🔒 Escrow deposited/withdrawn/refunded
-- 🔄 Recurring payment events
-- ✅ Username claimed
-
-### Configuration
-
-Notification providers are configured via environment variables:
-
-| Variable | Channel | Required |
-|----------|---------|----------|
-| `SENDGRID_API_KEY` | Email | No |
-| `SENDGRID_FROM_EMAIL` | Email | No |
-| `EXPO_ACCESS_TOKEN` | Push | No |
-| `TELEGRAM_BOT_TOKEN` | Telegram | No |
-
-Webhook channel requires no credentials and is always available.
+| POST   | `/usern

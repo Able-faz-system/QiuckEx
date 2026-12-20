@@ -73,7 +73,8 @@ impl EntryPoint {
             | EntryPoint::VoteForDispute
             | EntryPoint::ResolveDisputeMultiSig
             | EntryPoint::CleanupEscrow
-            | EntryPoint::ExtendEscrowTtl => None,
+            | EntryPoint::ExtendEscrowTtl
+            | EntryPoint::ExtendEscrowExpiry => None,
         }
     }
 

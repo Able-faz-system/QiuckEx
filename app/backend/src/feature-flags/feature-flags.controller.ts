@@ -1,14 +1,25 @@
 import {
   Body,
   Controller,
+  Delete,
+  ForbiddenException,
   Get,
   Param,
   Patch,
+  Post,
   Query,
   Req,
   UseGuards,
 } from '@nestjs/common';
-import { ApiOperation, ApiResponse, ApiTags } from '@nestjs/swagger';
+import {
+  ApiHeader,
+  ApiOperation,
+  ApiProperty,
+  ApiPropertyOptional,
+  ApiResponse,
+  ApiTags,
+} from '@nestjs/swagger';
+import { IsOptional, IsString, MaxLength, MinLength } from 'class-validator';
 import { Request } from 'express';
 
 import {
@@ -50,9 +61,19 @@ function resolveAdminActor(req: AdminRequest): string {
 }
 
 @ApiTags('feature-flags')
+@ApiHeader({
+  name: 'X-Admin-Actor',
+  description:
+    'Actor identity for audit attribution when an API key is not present. ' +
+    'Required for admin write operations when no X-API-Key header is provided.',
+  required: false,
+})
 @Controller()
 export class FeatureFlagsController {
-  constructor(private readonly featureFlagsService: FeatureFlagsService) {}
+  constructor(
+    private readonly featureFlagsService: FeatureFlagsService,
+    private readonly auditService: AuditService,
+  ) {}
 
   @Get('admin/feature-flags')
   @UseGuards(ApiKeyGuard)
@@ -61,6 +82,44 @@ export class FeatureFlagsController {
   @ApiOperation({ summary: 'List feature flags and flag store status' })
   async listFlags() {
     return this.featureFlagsService.listFlags();
+  }
+
+  @Patch('admin/feature-flags/username.ranking_weights')
+  @ApiOperation({
+    summary: 'Update username search ranking weights',
+    description:
+      'Updates the `username.ranking_weights` feature flag metadata with new ranking ' +
+      'weights. Weights are relative—they are normalised internally before scoring so ' +
+      'the caller need not ensure they sum to 1. ' +
+      '\n\n**Ranking formula (after normalisation):**\n' +
+      '```\n' +
+      'score = w_similarity   * normalizedSimilarity\n' +
+      '      + w_txVolume     * normalizedTxVolume\n' +
+      '      + w_lastActiveAt * normalizedRecency\n' +
+      '      + w_isFeatured   * (isFeatured ? 1 : 0)\n' +
+      '```\n' +
+      'Changes take effect within 60 seconds (cache TTL).',
+  })
+  @ApiBody({ type: UpdateRankingWeightsDto })
+  @ApiResponse({ status: 200, description: 'Ranking weights updated' })
+  async updateRankingWeights(
+    @Body() body: UpdateRankingWeightsDto,
+    @Headers('x-admin-actor') actorHeader?: string,
+  ) {
+    const actor = actorHeader?.trim() || 'admin-ui';
+    const FLAG_KEY = 'username.ranking_weights';
+    // Load the current flag so we can merge the incoming partial weights into
+    // the existing metadata rather than replacing unmentioned keys.
+    const current = await this.featureFlagsService.getFlagOrThrow(FLAG_KEY);
+    const currentMeta = (current.metadata ?? {}) as Record<string, unknown>;
+    const mergedMeta: Record<string, unknown> = {
+      ...currentMeta,
+      ...(body.similarity !== undefined ? { similarity: body.similarity } : {}),
+      ...(body.transactionVolume !== undefined ? { transactionVolume: body.transactionVolume } : {}),
+      ...(body.lastActiveAt !== undefined ? { lastActiveAt: body.lastActiveAt } : {}),
+      ...(body.isFeatured !== undefined ? { isFeatured: body.isFeatured } : {}),
+    };
+    return this.featureFlagsService.updateFlag(FLAG_KEY, { metadata: mergedMeta }, actor);
   }
 
   @Get('admin/feature-flags/:key')
@@ -78,6 +137,7 @@ export class FeatureFlagsController {
   @RateLimitTier("mutation")
   @ApiOperation({ summary: 'Update a feature flag and audit the change' })
   @ApiResponse({ status: 200, description: 'Feature flag updated successfully' })
+  @ApiResponse({ status: 403, description: 'Anonymous changes are blocked' })
   async updateFlag(
     @Param('key') key: string,
     @Body() body: UpdateFeatureFlagDto,

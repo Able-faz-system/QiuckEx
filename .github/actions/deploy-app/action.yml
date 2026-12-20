@@ -17,14 +17,66 @@ inputs:
   app_url:
     description: Base URL of the deployed app (for health check)
     required: true
+  preview_scope:
+    description: Optional per-PR namespace for preview deployments (e.g. pr-123)
+    required: false
+    default: ""
+  stellar_network:
+    description: Stellar network the deployment must target (staging/preview must be testnet)
+    required: false
+    default: "testnet"
+  attestation_digest:
+    description: >
+      Image digest (e.g. sha256:...) to verify build provenance for before deploying.
+      When set, `gh attestation verify` must succeed or the deployment is aborted.
+      Production callers must pass the digest produced by the release workflow.
+    required: false
+    default: ""
 
 runs:
   using: composite
   steps:
+    - name: Enforce testnet-only for staging/preview
+      shell: bash
+      env:
+        ENVIRONMENT: ${{ inputs.environment }}
+        STELLAR_NETWORK: ${{ inputs.stellar_network }}
+      run: |
+        # Staging and preview deployments must never connect to mainnet.
+        if [ "${ENVIRONMENT}" != "production" ] && [ "${STELLAR_NETWORK}" != "testnet" ]; then
+          echo "::error::Refusing to deploy ${ENVIRONMENT} with STELLAR_NETWORK=${STELLAR_NETWORK} (must be testnet)"
+          exit 1
+        fi
+        echo "STELLAR_NETWORK=${STELLAR_NETWORK} (environment=${ENVIRONMENT})"
+
+    - name: Verify build provenance attestation
+      if: inputs.attestation_digest != ''
+      shell: bash
+      env:
+        ATTESTATION_DIGEST: ${{ inputs.attestation_digest }}
+        IMAGE_TAG: ${{ inputs.image_tag }}
+        GIT_SHA: ${{ inputs.git_sha }}
+        GH_TOKEN: ${{ inputs.deploy_token }}
+      run: |
+        # Fail closed: never promote an artifact whose provenance cannot be verified.
+        if [ -z "${ATTESTATION_DIGEST}" ]; then
+          echo "::error::attestation_digest is empty; refusing to deploy unverified artifact"
+          exit 1
+        fi
+        echo "Verifying provenance for ${IMAGE_TAG} (digest=${ATTESTATION_DIGEST}) ..."
+        if ! gh attestation verify "oci://${IMAGE_TAG}" \
+          --repo "${GITHUB_REPOSITORY}" \
+          --source-digest "${GIT_SHA}"; then
+          echo "::error::Provenance verification failed for ${IMAGE_TAG} (digest=${ATTESTATION_DIGEST}); aborting deployment"
+          exit 1
+        fi
+        echo "Provenance verified for ${IMAGE_TAG} (digest=${ATTESTATION_DIGEST})"
+
     - name: Trigger deployment
       shell: bash
       env:
         DEPLOY_TOKEN: ${{ inputs.deploy_token }}
+        STELLAR_NETWORK: ${{ inputs.stellar_network }}
       run: |
         # Replace this curl with your actual deploy platform call
         # (Render deploy hook, Railway redeploy, Fly.io deploy, etc.)
@@ -35,15 +87,27 @@ runs:
           -d '{
             "image": "${{ inputs.image_tag }}",
             "sha": "${{ inputs.git_sha }}",
-            "environment": "${{ inputs.environment }}"
+            "environment": "${{ inputs.environment }}",
+            "preview_scope": "${{ inputs.preview_scope }}",
+            "env": {
+              "STELLAR_NETWORK": "'"${STELLAR_NETWORK}"'",
+              "ENABLE_MAINNET_FEATURES": "false"
+            }
           }' || true   # remove `|| true` once real endpoint is wired up
 
     - name: Wait for health check
       shell: bash
+      env:
+        PREVIEW_SCOPE: ${{ inputs.preview_scope }}
       run: |
-        echo "Waiting for ${{ inputs.app_url }}/health ..."
+        if [ -n "${PREVIEW_SCOPE}" ]; then
+          HEALTH_URL="${{ inputs.app_url }}/${PREVIEW_SCOPE}/health"
+        else
+          HEALTH_URL="${{ inputs.app_url }}/health"
+        fi
+        echo "Waiting for ${HEALTH_URL} ..."
         for i in $(seq 1 24); do
-          STATUS=$(curl -o /dev/null -s -w "%{http_code}" "${{ inputs.app_url }}/health" || echo "000")
+          STATUS=$(curl -o /dev/null -s -w "%{http_code}" "${HEALTH_URL}" || echo "000")
           if [ "$STATUS" = "200" ]; then
             echo "Health check passed (attempt ${i})"
             exit 0
@@ -57,4 +121,4 @@ runs:
     - name: Log release metadata
       shell: bash
       run: |
-        echo "::notice title=Release [${{ inputs.environment }}]::image=${{ inputs.image_tag }} | sha=${{ inputs.git_sha }} | env=${{ inputs.environment }} | ts=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+        echo "::notice title=Release [${{ inputs.environment }}]::image=${{ inputs.image_tag }} | sha=${{ inputs.git_sha }} | env=${{ inputs.environment }} | preview_scope=${{ inputs.preview_scope }} | network=${{ inputs.stellar_network }} | attestation_digest=${{ inputs.attestation_digest }} | ts=$(date -u +%Y-%m-%dT%H:%M:%SZ)"

@@ -16,12 +16,17 @@ interface ErrorResponseBody {
   error: {
     code: string;
     message: string | string[];
-    /** Stable alias for correlationId — used by clients to trace requests */
+    /** Stable trace identifier — always present on every error response. */
+    traceId?: string;
+    /** Stable alias for traceId — used by clients to trace requests */
     request_id?: string;
     correlationId?: string;
     details?: unknown;
   };
 }
+
+const DEFAULT_CODE = "INTERNAL_ERROR";
+const DEFAULT_MESSAGE = "An unexpected error occurred";
 
 type ValidationExceptionPayload = {
   code: "VALIDATION_ERROR";
@@ -61,10 +66,19 @@ export class GlobalHttpExceptionFilter implements ExceptionFilter {
     const request = ctx.getRequest<Request>();
     const isProduction = this.config.isProduction;
 
-    // Extract correlation ID for traceability
-    const correlationId = (request as Record<string, unknown>)[
-      "correlationId"
-    ] as string | undefined;
+    // Extract correlation ID for traceability, falling back to the
+    // async-local context when the request-scoped value is missing.
+    const correlationId =
+      ((request as Record<string, unknown>)["correlationId"] as
+        | string
+        | undefined) ?? getCorrelationId();
+
+    // Always emit the correlation ID response header before writing the body.
+    if (correlationId) {
+      response.setHeader("X-Correlation-ID", correlationId);
+      response.setHeader("x-request-id", correlationId);
+      response.setHeader("x-correlation-id", correlationId);
+    }
 
     let status: number = HttpStatus.INTERNAL_SERVER_ERROR;
     let code: string = "INTERNAL_SERVER_ERROR";
