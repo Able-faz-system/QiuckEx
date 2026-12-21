@@ -1,26 +1,14 @@
-import { Injectable, Logger } from "@nestjs/common";
-import { createHash } from "crypto";
-import { Horizon, Keypair } from "@stellar/stellar-sdk";
-import {
-  SupabaseService,
-  SearchProfileResult,
-  TrendingCreatorResult,
-  FeaturedProfileResult,
-  MarketplaceListing,
-  EditableProfileRecord,
-} from "../supabase/supabase.service";
+import { Inject, Injectable } from "@nestjs/common";
 import { decodeCursor } from "../common/pagination/cursor.util";
-import { SupabaseUniqueConstraintError } from "../supabase/supabase.errors";
 import { AppConfigService } from "../config";
 import { DiscoveryCacheService } from "./cache/discovery-cache.service";
-import { UsernameRankingService } from "./username-ranking.service";
+import { buildDeterministicEventId } from "../events/outbox/outbox.types";
 import {
   USERNAME_MIN_LENGTH,
   USERNAME_MAX_LENGTH,
   USERNAME_PATTERN,
 } from "./constants";
 import {
-  UsernameConflictError,
   UsernameLimitExceededError,
   UsernameValidationError,
   UsernameErrorCode,
@@ -94,20 +82,32 @@ type DiscoveryOperation =
   | "trending"
   | "recently_active"
   | "featured";
+import {
+  USERNAMES_REPOSITORY,
+  type UsernamesRepository,
+  type SearchProfileResult,
+  type TrendingCreatorResult,
+  type FeaturedProfileResult,
+  type MarketplaceListing,
+  type UsernameRow,
+  type ProfileCustomization,
+  type ProfileResult,
+} from "./usernames.repository";
+import type { UpdateProfileDto } from "../dto/profile/update-profile.dto";
+import { ProfileResponseDto, toProfileResponse } from "../dto/profile/profile-response.dto";
 
 /**
- * Hash a value (e.g. a search query) so it can be logged for correlation
- * without exposing the raw, potentially PII-bearing value.
+ * Pick the value to persist for one field of a partial profile update.
+ *
+ * `undefined` means the caller did not mention the field, so the stored value
+ * is kept. `null` means the caller cleared it. The DTO has already collapsed
+ * `""` to `null` and trimmed the rest, so the stored value never changes shape.
  */
-function hashForLog(value: string): string {
-  return createHash("sha256").update(value).digest("hex").slice(0, 16);
-}
-
-export interface UsernameRow {
-  id: string;
-  username: string;
-  public_key: string;
-  created_at: string;
+function resolveField(
+  submitted: string | null | undefined,
+  stored: string | null,
+): string | null {
+  return submitted === undefined ? stored : submitted;
 }
 
 @Injectable()
@@ -115,7 +115,8 @@ export class UsernamesService {
   private readonly logger = new Logger(UsernamesService.name);
 
   constructor(
-    private readonly supabase: SupabaseService,
+    @Inject(USERNAMES_REPOSITORY)
+    private readonly usernamesRepository: UsernamesRepository,
     private readonly config: AppConfigService,
     private readonly cache: DiscoveryCacheService,
     private readonly rankingService: UsernameRankingService,
@@ -218,14 +219,16 @@ export class UsernamesService {
       }
     }
 
-    try {
-      await this.supabase.insertUsername(normalized, publicKey);
-    } catch (error) {
-      if (error instanceof SupabaseUniqueConstraintError) {
-        throw new UsernameConflictError(normalized);
-      }
-      throw error;
-    }
+    await this.usernamesRepository.claimUsernameWithOutbox(
+      normalized,
+      publicKey,
+      buildDeterministicEventId("username.claimed", normalized),
+      {
+        username: normalized,
+        publicKey,
+        timestamp: new Date().toISOString(),
+      },
+    );
 
     return { ok: true };
   }
@@ -279,16 +282,14 @@ export class UsernamesService {
    * Count usernames registered for a wallet (for limit enforcement).
    */
   async countByPublicKey(publicKey: string): Promise<number> {
-    return this.supabase.countUsernamesByPublicKey(publicKey);
+    return this.usernamesRepository.countUsernamesByPublicKey(publicKey);
   }
 
   /**
    * List usernames for a wallet.
    */
   async listByPublicKey(publicKey: string): Promise<UsernameRow[]> {
-    return this.supabase.listUsernamesByPublicKey(publicKey) as Promise<
-      UsernameRow[]
-    >;
+    return this.usernamesRepository.listUsernamesByPublicKey(publicKey);
   }
 
   async getProfileSettings(publicKey: string): Promise<EditableProfileRecord[]> {
@@ -452,8 +453,8 @@ export class UsernamesService {
     const fetchWindow = decodedCursor ? 100 : effectiveLimit + 1;
 
     const [profilesResult, listingsResult] = await Promise.all([
-      this.supabase.searchPublicUsernames(normalizedQuery, fetchWindow),
-      this.supabase.searchActiveListings(normalizedQuery, fetchWindow),
+      this.usernamesRepository.searchPublicUsernames(normalizedQuery, fetchWindow),
+      this.usernamesRepository.searchActiveListings(normalizedQuery, fetchWindow),
     ]);
 
     const profileResults = profilesResult.map((profile) => ({
@@ -543,20 +544,10 @@ export class UsernamesService {
       results = cachedResults;
       cacheHit = true;
     } else {
-      try {
-        results = await this.supabase.searchPublicUsernames(
-          normalizedQuery,
-          fetchWindow,
-        );
-      } catch (error) {
-        this.recordDiscovery("search", startedAt, {
-          cacheHit: false,
-          resultCount: 0,
-          queryHash,
-          failureReason: "backend_error",
-        });
-        throw error;
-      }
+      results = await this.usernamesRepository.searchPublicUsernames(
+        normalizedQuery,
+        fetchWindow,
+      );
       this.cache.setSearchResults(normalizedQuery, fetchWindow, results);
     }
 
@@ -592,7 +583,7 @@ export class UsernamesService {
 
     // Update activity timestamp for clicked results (async, non-blocking)
     if (data.length > 0) {
-      this.supabase.updateUsernameActivity(data[0].username).catch(() => {
+      this.usernamesRepository.updateUsernameActivity(data[0].username).catch(() => {
         // Ignore errors - activity tracking is best-effort
       });
     }
@@ -641,19 +632,10 @@ export class UsernamesService {
       results = cachedResults;
       cacheHit = true;
     } else {
-      try {
-        results = await this.supabase.getTrendingCreators(
-          timeWindowHours,
-          fetchWindow,
-        );
-      } catch (error) {
-        this.recordDiscovery("trending", startedAt, {
-          cacheHit: false,
-          resultCount: 0,
-          failureReason: "backend_error",
-        });
-        throw error;
-      }
+      results = await this.usernamesRepository.getTrendingCreators(
+        timeWindowHours,
+        fetchWindow,
+      );
       this.cache.setTrendingResults(timeWindowHours, fetchWindow, results);
     }
 
@@ -733,19 +715,10 @@ export class UsernamesService {
       results = cachedResults;
       cacheHit = true;
     } else {
-      try {
-        results = await this.supabase.getRecentlyActiveUsers(
-          timeWindowHours,
-          fetchWindow,
-        );
-      } catch (error) {
-        this.recordDiscovery("recently_active", startedAt, {
-          cacheHit: false,
-          resultCount: 0,
-          failureReason: "backend_error",
-        });
-        throw error;
-      }
+      results = await this.usernamesRepository.getRecentlyActiveUsers(
+        timeWindowHours,
+        fetchWindow,
+      );
       this.cache.setRecentlyActiveResults(timeWindowHours, fetchWindow, results);
     }
 
@@ -807,18 +780,7 @@ export class UsernamesService {
 
     const effectiveLimit = Math.min(100, Math.max(1, limit));
     const fetchWindow = decodedCursor ? 100 : effectiveLimit + 1;
-
-    let results: FeaturedProfileResult[];
-    try {
-      results = await this.supabase.getFeaturedUsernames(fetchWindow);
-    } catch (error) {
-      this.recordDiscovery("featured", startedAt, {
-        cacheHit: false,
-        resultCount: 0,
-        failureReason: "backend_error",
-      });
-      throw error;
-    }
+    const results = await this.usernamesRepository.getFeaturedUsernames(fetchWindow);
 
     let windowed = results;
     if (decodedCursor) {
@@ -876,7 +838,7 @@ export class UsernamesService {
     const cached = this.cache.getProfile(normalized);
     if (cached) return cached;
 
-    const profile = await this.supabase.getPublicProfile(normalized);
+    const profile = await this.usernamesRepository.getPublicProfile(normalized);
     if (profile) {
       this.cache.setProfile(normalized, profile);
     }
@@ -1301,6 +1263,7 @@ export class UsernamesService {
       record.status === "announced" &&
       record.graceEndsAt !== null &&
       Date.now() < Date.parse(record.graceEndsAt);
+    await this.usernamesRepository.togglePublicProfile(normalized, isPublic);
 
     return {
       username: record.username,
@@ -1319,7 +1282,7 @@ export class UsernamesService {
     const normalized = this.normalizeUsername(username);
     this.validateFormat(normalized);
 
-    const result = await this.supabase.getUsername(normalized);
+    const result = await this.usernamesRepository.getUsername(normalized);
     if (!result) {
       throw new UsernameValidationError(
         UsernameErrorCode.NOT_FOUND,
@@ -1329,5 +1292,143 @@ export class UsernamesService {
     }
 
     return result;
+  }
+
+  /**
+   * Load a profile's editable fields for its owning wallet.
+   *
+   * Ownership is verified against `public_key` rather than trusting the caller's
+   * claim, matching `togglePublicProfile`. A mismatch is reported as "not found"
+   * rather than "forbidden" so the endpoint cannot be used to discover which
+   * usernames exist.
+   */
+  async getOwnedProfile(
+    username: string,
+    publicKey: string,
+  ): Promise<ProfileResult> {
+    const normalized = this.normalizeUsername(username);
+    this.validateFormat(normalized);
+
+    const profile = await this.usernamesRepository.getProfileForOwner(normalized);
+    if (!profile || profile.public_key !== publicKey) {
+      throw this.profileNotOwnedError();
+    }
+
+    return profile;
+  }
+
+  /**
+   * Persist the presentation fields of a profile owned by `publicKey`.
+   *
+   * Fields the caller omitted are left as they are, so this is a partial update
+   * rather than a full-document replace.
+   *
+   * @throws UsernameValidationError NOT_FOUND when the profile does not exist or
+   * is owned by a different wallet.
+   */
+  async updateOwnedProfile(dto: UpdateProfileDto): Promise<ProfileResult> {
+    const normalized = this.normalizeUsername(dto.username);
+    this.validateFormat(normalized);
+
+    const current = await this.getOwnedProfile(normalized, dto.publicKey);
+
+    // Start from the stored values and overlay only what the caller sent, so an
+    // omitted field is genuinely untouched rather than nulled out.
+    const customization: ProfileCustomization = {
+      primary_color: resolveField(dto.primaryColor, current.primary_color),
+      avatar_url: resolveField(dto.avatarUrl, current.avatar_url),
+      bio: resolveField(dto.bio, current.bio),
+      twitter_handle: resolveField(dto.twitterHandle?.replace(/^@/, ''), current.twitter_handle),
+      discord_handle: resolveField(dto.discordHandle?.replace(/^@/, ''), current.discord_handle),
+      github_handle: resolveField(dto.githubHandle?.replace(/^@/, ''), current.github_handle),
+    };
+
+    const updated = await this.usernamesRepository.updateProfileCustomization(
+      normalized,
+      customization,
+    );
+
+    if (!updated) {
+      // The row existed moments ago, so a null here means it was deleted
+      // concurrently rather than that the update was rejected.
+      throw new UsernameValidationError(
+        UsernameErrorCode.NOT_FOUND,
+        "Username not found",
+        "username",
+      );
+    }
+
+    // The public profile surface reads from cache, so a customization change
+    // has to be visible on the next public read, not the next one.
+    this.cache.invalidateForUsername(normalized);
+
+    return updated;
+  }
+
+  private profileNotOwnedError(): UsernameValidationError {
+    return new UsernameValidationError(
+      UsernameErrorCode.NOT_FOUND,
+      "Username not found or does not belong to this wallet",
+      "username",
+    );
+  }
+
+  /**
+   * Presentation fields for an already-confirmed *public* profile.
+   *
+   * Separate from `getOwnedProfile` because the public route has no wallet
+   * identity to verify against: `is_public` is the gate, and the caller must
+   * have established it first. Returns `null` for every field when the row is
+   * missing, so the public response shape stays stable.
+   *
+   * Reads through the repository rather than the discovery cache on purpose.
+   * That cache is keyed by username and already holds the visibility-filtered
+   * `SearchProfileResult` for public reads, so writing a wider row under the
+   * same key would make the shape that cache returns depend on call order.
+   */
+  async getPublicCustomization(
+    username: string,
+  ): Promise<ProfileCustomization> {
+    const normalized = this.normalizeUsername(username);
+
+    const profile = await this.usernamesRepository.getProfileForOwner(normalized);
+    if (!profile) {
+      return {
+        primary_color: null,
+        avatar_url: null,
+        bio: null,
+        twitter_handle: null,
+        discord_handle: null,
+        github_handle: null,
+      };
+    }
+
+    return {
+      primary_color: profile.primary_color,
+      avatar_url: profile.avatar_url,
+      bio: profile.bio,
+      twitter_handle: profile.twitter_handle,
+      discord_handle: profile.discord_handle,
+      github_handle: profile.github_handle,
+    };
+  }
+
+  /**
+   * Load the full public profile (camelCase) in a single query with the
+   * `is_public = true` filter baked in. Returns null if the profile doesn't
+   * exist or is private. This replaces the two-step read that had a TOCTOU
+   * window and emitted snake_case keys.
+   */
+  async getPublicProfileForDisplay(
+    username: string,
+  ): Promise<ProfileResponseDto | null> {
+    const normalized = this.normalizeUsername(username);
+    const profile = await this.usernamesRepository.getPublicProfileForDisplay(
+      normalized,
+    );
+    if (!profile) {
+      return null;
+    }
+    return toProfileResponse(profile);
   }
 }
