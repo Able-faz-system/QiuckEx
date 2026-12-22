@@ -1,6 +1,7 @@
 "use client";
 
 import { useState, useCallback, useEffect, useMemo } from "react";
+import { logWarning } from "@/lib/logger";
 
 export type WalletType = "freighter" | "lobstr" | "xbull" | "albedo" | "demo";
 
@@ -184,7 +185,7 @@ export function useWallet() {
         }
       }
     } catch (err) {
-      console.warn("Failed to restore wallet session:", err);
+      logWarning("Failed to restore wallet session:", err);
     } finally {
       setIsRestoring(false);
     }

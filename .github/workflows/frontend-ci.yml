@@ -364,3 +364,40 @@ jobs:
           else
             echo "✅ No problematic HTTP URLs found"
           fi
+
+  e2e-journeys:
+    name: Playwright Critical Journeys
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: app/frontend
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: app/frontend/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Install Playwright Chromium
+        run: npx playwright install --with-deps chromium
+
+      - name: Run critical-journey E2E suite
+        run: npm run test:journeys
+        env:
+          CI: "true"
+
+      - name: Upload Playwright report
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-journeys-report
+          path: |
+            app/frontend/playwright-report
+            app/frontend/test-results/journeys
+          retention-days: 7

@@ -1,3 +1,4 @@
+import { logWarning } from "@/lib/logger";
 export type ErrorContext = {
   requestId?: string;
   correlationId?: string;
@@ -190,10 +191,16 @@ class ErrorReporter {
       appVersion,
       environment,
     });
+    };
+
+    if (!enabled || environment === "development") {
+      logWarning("Client error reporting is disabled.");
+      return;
+    }
 
     const url = process.env.NEXT_PUBLIC_ERROR_REPORTING_URL;
     if (!url) {
-      console.warn("Client error reporting URL is not configured.");
+      logWarning("Client error reporting URL is not configured.");
       return;
     }
 
@@ -206,10 +213,10 @@ class ErrorReporter {
         body: JSON.stringify(errorPayload),
       });
       if (!response.ok) {
-        console.warn(`Client error report failed with status ${response.status}.`);
+        logWarning(`Client error report failed with status ${response.status}.`);
       }
     } catch (sendError) {
-      console.warn("Failed to send client error report.");
+      logWarning("Failed to send client error report.");
     }
   }
 }

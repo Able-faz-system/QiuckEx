@@ -22,6 +22,8 @@ import {
   type ActivityFeedResponse,
 } from "@/hooks/activityFeedApi";
 import { formatCurrency } from "@/lib/formatting";
+import { ActivityTransactionTable } from "@/components/ActivityTransactionTable";
+import { toPaymentStatus } from "@/components/PaymentStatusBadge";
 
 // Code-split the charts: recharts (~400 KB) is only needed once the analytics
 // section renders, so keep it out of the route's first-load JS.
@@ -46,11 +48,6 @@ type DashboardResponse = {
 
 function toAnchorId(prefix: string, value: string) {
   return `${prefix}-${value.toLowerCase().replace(/[^a-z0-9]+/g, "-")}`;
-}
-
-function shortAddress(key: string): string {
-  if (key.length <= 12) return key;
-  return `${key.slice(0, 6)}…${key.slice(-4)}`;
 }
 
 const FOCUS_RING_CLASS =
@@ -659,165 +656,10 @@ function DashboardContent() {
             </div>
           ) : (
             <>
-              <div className="overflow-x-auto">
-                <table className="min-w-[700px] w-full text-left">
-                  <caption className="sr-only">
-                    Recent payment activity from the Stellar network.
-                  </caption>
-                  <thead>
-                    <tr className="border-b border-border text-[10px] font-semibold uppercase tracking-[0.24em] text-muted">
-                      <th className="px-6 py-4 sm:px-10 sm:py-6">
-                        Transaction
-                      </th>
-                      <th className="px-6 py-4 sm:px-10 sm:py-6">Amount</th>
-                      <th className="px-6 py-4 sm:px-10 sm:py-6">
-                        Memo / Status
-                      </th>
-                      <th className="px-6 py-4 sm:px-10 sm:py-6">From / To</th>
-                      <th className="px-6 py-4 sm:px-10 sm:py-6">Date</th>
-                    </tr>
-                  </thead>
-
-                  <tbody className="divide-y divide-border">
-                    {(data?.items ?? []).map((item, index) => {
-                      const isHighlighted = item.id === highlightedTransaction;
-
-                      return (
-                        <tr
-                          key={item.id}
-                          id={toAnchorId("transaction", item.id)}
-                          tabIndex={-1}
-                          className={`transition ${
-                            isHighlighted
-                              ? "bg-indigo-500/10"
-                              : "hover:bg-surface"
-                          }`}
-                        >
-                          <td className="px-6 py-6 sm:px-10">
-                            <div className="flex items-center gap-3">
-                              <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-surface font-mono text-[10px] opacity-70">
-                                #{index + 1}
-                              </span>
-                              <span className="font-mono text-sm text-foreground sm:text-base">
-                                {shortAddress(item.id)}
-                              </span>
-                            </div>
-                          </td>
-                          <td className="px-6 py-6 text-lg font-semibold sm:px-10">
-                            {item.amount} {item.asset}
-                          </td>
-                          <td className="px-6 py-6 sm:px-10">
-                            <div className="flex flex-col gap-1.5">
-                              {item.memo ? (
-                                <span className="font-semibold text-foreground">
-                                  {item.memo}
-                                </span>
-                              ) : (
-                                <span className="text-xs italic text-subtle">
-                                  No memo
-                                </span>
-                              )}
-                              <span
-                                className={`inline-flex w-fit items-center rounded-full border px-2 py-0.5 text-[10px] font-semibold uppercase tracking-[0.24em] ${getStatusClasses(
-                                  item.status,
-                                )}`}
-                              >
-                                {item.status}
-                              </span>
-                            </div>
-                          </td>
-                          <td className="px-6 py-6 sm:px-10">
-                            <div className="flex flex-col gap-1">
-                              <span className="text-xs text-muted">
-                                From:{" "}
-                                <span className="font-mono text-subtle">
-                                  {shortAddress(item.source)}
-                                </span>
-                              </span>
-                              <span className="text-xs text-muted">
-                                To:{" "}
-                                <span className="font-mono text-subtle">
-                                  {shortAddress(item.destination)}
-                                </span>
-                              </span>
-                            </div>
-                          </td>
-                          <td className="px-6 py-6 text-muted sm:px-10">
-                            {item.date}
-                          </td>
-                        </tr>
-                      </thead>
-
-                      <tbody className="divide-y divide-border">
-                        {filteredActivityItems.map((item, index) => {
-                          const isHighlighted =
-                            item.id === highlightedTransaction;
-
-                          return (
-                            <tr
-                              key={item.id}
-                              id={toAnchorId("transaction", item.id)}
-                              tabIndex={-1}
-                              className={`transition ${
-                                isHighlighted
-                                  ? "bg-indigo-500/10"
-                                  : "hover:bg-surface"
-                              }`}
-                            >
-                              <td className="px-6 py-6 sm:px-10">
-                                <div className="flex items-center gap-3">
-                                  <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-surface font-mono text-[10px] opacity-70">
-                                    #{index + 1}
-                                  </span>
-                                  <span className="font-mono text-sm text-foreground sm:text-base">
-                                    {shortAddress(item.id)}
-                                  </span>
-                                </div>
-                              </td>
-                              <td className="px-6 py-6 text-lg font-semibold sm:px-10">
-                                {item.amount} {item.asset}
-                              </td>
-                              <td className="px-6 py-6 sm:px-10">
-                                <div className="flex flex-col gap-1.5">
-                                  {item.memo ? (
-                                    <span className="font-semibold text-foreground">
-                                      {item.memo}
-                                    </span>
-                                  ) : (
-                                    <span className="text-xs italic text-subtle">
-                                      No memo
-                                    </span>
-                                  )}
-                                  <PaymentStatusBadge
-                                    status={toPaymentStatus(item.status)}
-                                  />
-                                </div>
-                              </td>
-                              <td className="px-6 py-6 sm:px-10">
-                                <div className="flex flex-col gap-1">
-                                  <span className="text-xs text-muted">
-                                    From:{" "}
-                                    <span className="font-mono text-subtle">
-                                      {shortAddress(item.source)}
-                                    </span>
-                                  </span>
-                                  <span className="text-xs text-muted">
-                                    To:{" "}
-                                    <span className="font-mono text-subtle">
-                                      {shortAddress(item.destination)}
-                                    </span>
-                                  </span>
-                                </div>
-                              </td>
-                              <td className="px-6 py-6 text-muted sm:px-10">
-                                {item.date}
-                              </td>
-                            </tr>
-                          );
-                        })}
-                      </tbody>
-                    </table>
-                  </div>
+              <ActivityTransactionTable
+                items={filteredActivityItems}
+                highlightedTransaction={highlightedTransaction}
+              />
 
                   <div className="flex flex-col items-center gap-4 bg-surface p-6 text-center sm:p-8">
                     {data?.nextCursor ? (

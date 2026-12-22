@@ -25,6 +25,10 @@ import { resolveNetworkSnapshot } from "./config/network.config";
 import { GlobalHttpExceptionFilter } from "./common/filters/global-http-exception.filter";
 import { mapValidationErrors } from "./common/utils/validation-error.mapper";
 import { SentryExceptionFilter, SentryService } from "./sentry";
+import {
+  beginDrain,
+  getShutdownDrainTimeoutMs,
+} from "./common/shutdown/shutdown-state";
 import { MetricsService } from "./metrics/metrics.service";
 import { OpenApiDocumentHolder } from "./common/swagger/openapi-document.holder";
 import { 
@@ -85,6 +89,18 @@ async function bootstrap() {
   });
 
   const configService = app.get(AppConfigService);
+
+  // Flip readiness and stop background work as soon as SIGTERM arrives. This
+  // listener is registered before enableShutdownHooks() so it runs first.
+  // The forced-exit deadline caps how long draining may take.
+  process.on("SIGTERM", () => {
+    beginDrain();
+    setTimeout(() => {
+      logger.warn("Shutdown drain timeout reached; forcing exit");
+      process.exit(0);
+    }, getShutdownDrainTimeoutMs()).unref();
+  });
+  app.enableShutdownHooks();
 
   // Validate critical configuration at startup
   validateCriticalConfig(configService, logger);

@@ -40,6 +40,7 @@ import {
 } from "@/hooks/analyticsApi";
 import { getQuickexApiBase } from "@/lib/api";
 import { resolvePublicKey } from "@/lib/publicKey";
+import { logError } from "@/lib/logger";
 
 // ─── Date-range filter ────────────────────────────────────────────────────────
 
@@ -261,7 +262,7 @@ export default function AnalyticsDashboard() {
       await exportAnalyticsReport(range, format, reportType);
       setExportMessage(`${format.toUpperCase()} report generated.`);
     } catch (error) {
-      console.error(error);
+      logError(error);
       setExportMessage(`Failed to export ${format.toUpperCase()} report.`);
     } finally {
       setExporting(null);

@@ -4,6 +4,7 @@ import {
   FeatureFlagValues,
 } from '@/config/feature-flags.config';
 import { getQuickexApiBase } from '@/lib/api';
+import { logWarning } from "@/lib/logger";
 
 type FeatureFlagSnapshotEntry = {
   key: string;
@@ -73,7 +74,7 @@ export const fetchFeatureFlags = async (
     writeSessionFlags(flags);
     return flags;
   } catch (error) {
-    console.warn('Failed to load feature flags. Using safe defaults.', error);
+    logWarning('Failed to load feature flags. Using safe defaults.', error);
     return { ...DEFAULT_FEATURE_FLAGS };
   }
 };

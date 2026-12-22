@@ -1,16 +1,6 @@
 import type { NextConfig } from "next";
 import path from "path";
 
-const CSP_HEADER_VALUE = [
-  "default-src 'self'",
-  "script-src 'self' 'unsafe-inline' 'unsafe-eval' https://horizon-testnet.stellar.org",
-  "style-src 'self' 'unsafe-inline'",
-  "img-src 'self' data: blob: https:",
-  "font-src 'self' data:",
-  "connect-src 'self' https: wss:",
-  "frame-ancestors 'none'",
-].join("; ");
-
 const nextConfig: NextConfig = {
   // Transpile the local workspace package so webpack resolves its deps
   // (e.g. openapi-fetch) from the frontend's own node_modules rather than
@@ -21,16 +11,13 @@ const nextConfig: NextConfig = {
   // (e.g. packages/api-client) correctly and suppress the lockfile warning.
   outputFileTracingRoot: path.join(__dirname, "../../"),
 
-  // Enforce HTTPS and Content-Security-Policy in production
+  // Static security headers. Content-Security-Policy is nonce-based and set per
+  // request in middleware.ts, so it is intentionally not defined here.
   async headers() {
     return [
       {
         source: "/(.*)",
         headers: [
-          {
-            key: "Content-Security-Policy",
-            value: CSP_HEADER_VALUE,
-          },
           {
             key: "Strict-Transport-Security",
             value: "max-age=63072000; includeSubDomains; preload",

@@ -1,3 +1,4 @@
+import { logError } from "@/lib/logger";
 /**
  * register-sw.ts (FE-64)
  *
@@ -15,7 +16,7 @@ export function registerServiceWorker(): void {
   }
   window.addEventListener("load", () => {
     navigator.serviceWorker.register("/sw.js").catch((err) => {
-      console.error("Service worker registration failed", err);
+      logError("Service worker registration failed", err);
     });
   });
 }

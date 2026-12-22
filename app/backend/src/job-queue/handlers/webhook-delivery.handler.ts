@@ -12,6 +12,7 @@ import { JobHandler, Job, CancellationToken, JobStatus } from '../types';
 import { WebhookDeliveryPayload } from '../types/job-payloads.types';
 import { NotificationLogRepository } from '../../notifications/notification-log.repository';
 import { NotificationEventType } from '../../notifications/types/notification.types';
+import { RESPONSE_BODY_MAX_BYTES, redactResponseBody } from '../../notifications/webhook-payload-redaction';
 import { WebhookProvider } from '../../notifications/providers/notification-provider.interface';
 import { JobRepository } from '../job.repository';
 
@@ -36,7 +37,7 @@ export class PermanentJobError extends Error {
 @Injectable()
 export class WebhookDeliveryHandler implements JobHandler<WebhookDeliveryPayload> {
   private readonly logger = new Logger(WebhookDeliveryHandler.name);
-  private readonly maxResponseBodyLength = 1000;
+  private readonly maxResponseBodyLength = RESPONSE_BODY_MAX_BYTES;
   private readonly requestTimeoutMs = 30000; // 30 seconds
 
   constructor(

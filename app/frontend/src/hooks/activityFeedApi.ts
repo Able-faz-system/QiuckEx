@@ -1,6 +1,7 @@
 import { getQuickexApiBase } from "@/lib/api";
 import { createQuickexClient } from "@quickex/api-client";
 import { resolvePublicKey } from "@/lib/publicKey";
+import { logWarning } from "@/lib/logger";
 
 /**
  * Activity feed item as displayed in the dashboard.
@@ -157,7 +158,7 @@ export async function fetchActivityFeed(
     if (!response.ok) {
       if (response.status >= 400 && response.status < 500) {
         // Client error (e.g. bad public key) — return empty, not degraded
-        console.warn(
+        logWarning(
           `Activity feed: client error ${response.status}, returning empty list`,
         );
         return { items: [], degraded: false };

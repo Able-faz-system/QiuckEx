@@ -1,3 +1,4 @@
+import { ETag } from "../common/interceptors/etag.interceptor";
 import {
   Body,
   Controller,
@@ -259,9 +260,12 @@ export class UsernamesController {
       });
     }
     if (result.status === "conflict") {
+      // Stable 409 payload: the authoritative version lets the client reconcile
+      // and retry from the latest state (INV-21).
       throw new ConflictException({
-        code: "PROFILE_CONFLICT",
+        code: "PROFILE_VERSION_CONFLICT",
         message: "Profile changed since it was loaded",
+        version: result.currentVersion,
       });
     }
     if (result.status === "malformed") {
@@ -597,6 +601,7 @@ export class UsernamesController {
   // featured) would otherwise be shadowed by ":username".
   @Get(":username")
   @RateLimitTier("public-read")
+  @ETag()
   @ApiOperation({
     summary: "Get profile by username",
     description: "Returns profile details for a given username. " +
