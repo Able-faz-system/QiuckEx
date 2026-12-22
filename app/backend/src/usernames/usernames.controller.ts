@@ -1,3 +1,4 @@
+import { ETag } from "../common/interceptors/etag.interceptor";
 import {
   Body,
   Controller,
@@ -600,6 +601,7 @@ export class UsernamesController {
   // featured) would otherwise be shadowed by ":username".
   @Get(":username")
   @RateLimitTier("public-read")
+  @ETag()
   @ApiOperation({
     summary: "Get profile by username",
     description: "Returns profile details for a given username. " +

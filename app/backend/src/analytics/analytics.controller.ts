@@ -1,3 +1,4 @@
+import { ETag } from '../common/interceptors/etag.interceptor';
 import { Controller, Get, Query, Req, Res, Sse, UseGuards } from '@nestjs/common';
 import { ApiOperation, ApiResponse, ApiTags } from '@nestjs/swagger';
 import { Request, Response } from 'express';
@@ -29,6 +30,7 @@ export class AnalyticsController {
   }
 
   @Get('report')
+  @ETag({ visibility: 'private' })
   @RateLimitTier('public-read')
   @ApiOperation({
     summary: 'Fetch dashboard analytics report (summary, asset distribution, and time-series)',
@@ -59,6 +61,7 @@ export class AnalyticsController {
   }
 
   @Get('time-series')
+  @ETag({ visibility: 'private' })
   @RateLimitTier('public-read')
   @ApiOperation({
     summary: 'Fetch only time-series analytics for chart rendering (daily/weekly/monthly)',
@@ -80,6 +83,7 @@ export class AnalyticsController {
   }
 
   @Get('assets')
+  @ETag({ visibility: 'private' })
   @RateLimitTier('public-read')
   @ApiOperation({
     summary: 'Fetch asset distribution for payment history',
@@ -144,6 +148,7 @@ export class AnalyticsController {
   }
 
   @Get('dashboard-summary')
+  @ETag({ visibility: 'private' })
   @RateLimitTier('public-read')
   @ApiOperation({
     summary: 'Fetch compact dashboard summary metrics for header cards',
