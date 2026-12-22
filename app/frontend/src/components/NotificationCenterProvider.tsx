@@ -21,6 +21,7 @@ import {
   markAllNotificationsRead,
   markNotificationRead,
 } from "@/lib/notificationsApi";
+import { logWarning, logError } from "@/lib/logger";
 
 type NotificationCenterContextValue = {
   notifications: StoredNotification[];
@@ -78,7 +79,7 @@ function readStoredNotifications(): StoredNotification[] {
     const parsedValue = JSON.parse(storedValue) as StoredNotification[];
     return Array.isArray(parsedValue) ? parsedValue : [];
   } catch (error) {
-    console.error("Unable to restore notifications", error);
+    logError("Unable to restore notifications", error);
     return [];
   }
 }
@@ -146,7 +147,7 @@ export function NotificationCenterProvider({
     );
 
     void markNotificationRead(id).catch((error) => {
-      console.warn("Unable to sync notification read state with backend", error);
+      logWarning("Unable to sync notification read state with backend", error);
     });
   }, []);
 
@@ -165,7 +166,7 @@ export function NotificationCenterProvider({
     );
 
     void markAllNotificationsRead().catch((error) => {
-      console.warn("Unable to sync notification read state with backend", error);
+      logWarning("Unable to sync notification read state with backend", error);
     });
   }, []);
 

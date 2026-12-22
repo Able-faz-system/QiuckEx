@@ -1,3 +1,4 @@
+import { logError } from "@/lib/logger";
 /**
  * Frontend environment variable validation.
  * Ensures all required variables are present at build/startup time.
@@ -110,7 +111,7 @@ export function getEnv() {
   const env = resolveEnv();
   const validation = validateEnv();
   if (!validation.isValid) {
-    console.error("Environment validation failed:", {
+    logError("Environment validation failed:", {
       missing: validation.missing,
       invalid: validation.invalid,
     });

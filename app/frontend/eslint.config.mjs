@@ -32,6 +32,16 @@ const eslintConfig = [
     rules: jsxA11y.flatConfigs.recommended.rules,
   },
   {
+    // Application code logs only through src/lib/logger.ts and never uses `any`.
+    // Test files are exempt because they mock browser and module globals.
+    files: ["src/**/*.{ts,tsx}"],
+    ignores: ["src/**/*.test.{ts,tsx}", "src/**/__tests__/**"],
+    rules: {
+      "no-console": "error",
+      "@typescript-eslint/no-explicit-any": "error",
+    },
+  },
+  {
     ignores: [
       "node_modules/**",
       ".next/**",
